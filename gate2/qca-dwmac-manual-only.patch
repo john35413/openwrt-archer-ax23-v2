@@ -1,0 +1,36 @@
+diff --git a/qca_dwmac_nss.c b/qca_dwmac_nss.c
+index bfb527c..4dae320 100755
+--- a/qca_dwmac_nss.c
++++ b/qca_dwmac_nss.c
+@@ -90,11 +90,6 @@ MODULE_PARM_DESC(ifmap, "netdev per NSS phys_if, '<if>:<netdev>[,<if>:<netdev>]'
+  */
+ static char dwmac_nss_ifnames[NSS_DP_MAX_INTERFACES][IFNAMSIZ];
+ 
+-static bool boot_unarmed;
+-module_param(boot_unarmed, bool, 0644);
+-MODULE_PARM_DESC(boot_unarmed,
+-		 "let qca-nss-drv boot the NSS core with no port armed (debug only)");
+-
+ static bool free_host_rx = true;
+ module_param(free_host_rx, bool, 0644);
+ MODULE_PARM_DESC(free_host_rx,
+@@ -935,7 +930,7 @@ int nss_dp_probe_gate(struct device *dev)
+ 	int i;
+ 
+ 	spin_lock(&dwmac_nss_gate_lock);
+-	if (READ_ONCE(dwmac_nss_fw_mask) || boot_unarmed) {
++	if (READ_ONCE(dwmac_nss_fw_mask) == BIT(1)) {
+ 		spin_unlock(&dwmac_nss_gate_lock);
+ 		return 0;
+ 	}
+@@ -1031,6 +1026,10 @@ static int dwmac_nss_fw_mask_apply(unsigned long mask)
+ 	unsigned long armed_now = 0;
+ 	int i, ret = 0;
+ 
++	/* This experimental build only owns GMAC1. */
++	if (mask & ~BIT(1))
++		return -EINVAL;
++
+ 	if (mask & ~GENMASK(NSS_DP_MAX_INTERFACES - 1, NSS_DP_START_IFNUM)) {
+ 		pr_warn("qca-dwmac-nss: fw_mask %#lx has bits outside phys_if %d..%d\n",
+ 			mask, NSS_DP_START_IFNUM, NSS_DP_MAX_INTERFACES - 1);

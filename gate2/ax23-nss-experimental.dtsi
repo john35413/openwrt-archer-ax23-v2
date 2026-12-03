@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Append to the public AX23 DTS only for the experimental build.
+#include "ipq5018-nss.dtsi"
+
+&nss_region {
+	reg = <0x0 0x40000000 0x0 0x00800000>;
+};
+
+&nss0 {
+	status = "okay";
+	/delete-property/ qcom,wlanredirect-enabled;
+	/delete-property/ qcom,wlan-dataplane-offload-enabled;
+};
+
+&{/soc@0/nss-common} {
+	status = "okay";
+};
+
+&{/soc@0/mdio@90000/switch@1d/ports/port@6} {
+	dsa-tag-protocol = "rtl8365mb-8021q";
+};

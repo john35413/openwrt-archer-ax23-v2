@@ -1,0 +1,27 @@
+# AX23 Gate 2 compile-only integration
+
+The AX23 base is `fbb780022edd2ebef592853b3d7bd8451d0c45d7` with OpenWrt `98b1185d039344553aaf8270d0661cfad4f0a54d`. See [patch provenance](PROVENANCE.md) for all dependency pins. The host control is that public AX23 configuration or the independent TX derivative. The experimental build adds this directory's kernel delta and DTS overlay. The experimental build already changes DSA tagging, reserved memory and host networking paths before manual activation.
+
+## Inputs and verification
+
+1. Prepare the public target's Linux 6.18.55 sources with the AX23 overlays and original 777 series. Apply `ax23-linux-6.18.55.patch` to that prepared Linux tree with `git apply --check` and `git apply`. It includes the reconstructed 762/779/783, the bridge protocol callback from 644, the complete 0959b, and the Realtek join/retag guards. The existing public PAUSE fix remains present once. It is an aggregate compile delta composed from the pinned community patches and does not supersede the maintainers' integration history.
+2. Use the same target toolchain and kernel configuration for the image and the modules. Enable bridge VLAN filtering, Realtek/RTL8365MB, the RTL8365MB 802.1Q tagger, DEBUG_FS, NF_CONNTRACK_EVENTS and NF_CONNTRACK_DSCPREMARK_EXT. Keep PSTORE_RAM disabled. Build `Image modules` and retain `Module.symvers`.
+3. Prepare the pinned qca-dwmac-nss and qca-dsa-nss source from the community kernel package directories. Apply `qca-dwmac-manual-only.patch` to the glue source. Prepare the exact r39 driver, r39 ECM and pinned client archives and apply their feed patch directories. Set `exports/nss_arch.h` to `arch/nss_ipq50xx_64.h` in the driver. Build the six modules together so modpost sees their mutual exports and the target kernel export table. Use the feed's compiler includes/warning settings, LOW, IPv6, virtual interfaces, VLAN and PPPoE, with WLAN offload/vdev/mesh off. Select only VLAN and PPPoE clients and the NSS ECM front end. Use the matching standard kernel modules for realtek-dsa, VLAN, PPPoE and conntrack.
+4. Compile the board DTB with `ax23-nss-experimental.dtsi` appended to the public board DTS and the pinned community NSS include available. Check the two core/common nodes, the CPU-port tag property, four disjoint reservations, omitted ramoops and intact switch reset GPIO. The control uses the public DT with no NSS nodes or tag override. Keep the two kernels and root filesystems distinct.
+5. The module output tree has `glue/`, `drv/`, `clients/vlan/`, `clients/pppoe/`, `dsa/` and `ecm/` matching the sources. Run `sh gate2/stage-activation.sh module-output new-overlay-dir` to stage the controller and six modules outside the kmodloader and depmod search paths. Add only this overlay to a fresh experimental root filesystem. Verify that there are no other installed NSS packages, startup links, module aliases, hotplug rules or first-boot defaults. Supply the reference firmware separately only under authorized access and verify its provenance. There is no firmware in the compile-only APK.
+
+## Activation boundary
+
+The manual controller requires a local serial console, the AX23 compatible string, GMAC1's OF node, the boot-time 802.1Q tagger, a flowtable-free bench ruleset, and an empty NSS module state. It loads the kernel's ordinary conntrack/PPPoE dependencies and then the glue and driver with a zero mask. The glue has no bypass for a zero mask and it rejects a mask with any bit outside GMAC1. The controller checks that the core has yet to select a firmware line before writing the arm mask. It checks the reference line and GMAC1's started status before loading VLAN, PPPoE, DSA clients and finally ECM. It makes no persistent config changes.
+
+Failures before claim unload the staged NSS core and glue when possible. A failure from the moment of writing the arm mask is treated as potential DMA ownership and requires a reboot to the separate host control. The controller attempts ECM unload and conduit isolation on that path. It leaves the boot-local lock in place until reboot, even after failures. These steps do not prove DMA shutdown or protect a test network if containment fails. The bench needs isolated traffic and an independent physical console.
+
+Use `python3 -B tests/host/check_ax23_nss_activation.py` for the host transaction tests. This is a compile-only candidate and leaves runtime ownership, VLAN isolation and recovery for hardware validation.
+
+## Verified compilation and open hardware gates
+
+The target Linux 6.18.55 Image, RTL8365MB module, and all six external NSS modules compiled and linked with the OpenWrt AArch64 GCC 14.4.0 toolchain. Kernel and external modpost passed. The driver, ECM and client modules also compiled with the feed's 11.4 ABI switches. Both DTBs were decoded and the activation transaction passed eight mocked failure cases. The experimental DTB adds an 8 MiB NSS reservation and a boot-selected VLAN tag. The 48 MiB WCSS region and switch-reset GPIO are preserved. Ramoops is omitted.
+
+Firmware ABI compatibility and physical operation remain unverified. The OEM NSS blob was unavailable to this reconstruction. The [ABI and memory review](ABI-AND-MEMORY.md) covers the public reference sources and remaining checks. Family C and D VLAN isolation, cold boot, DMA ownership, ECM, packet exceptions, and restart need physical validation.
+
+This branch contains redistributable source and engineering notes. It contains no firmware or built packages.

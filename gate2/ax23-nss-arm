@@ -1,0 +1,122 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+# The experimental image stores the reviewed modules outside kmodloader's paths.
+modules=/usr/lib/ax23-nss
+debug=/sys/kernel/debug/qca-dwmac-nss
+state=/run/ax23-nss.state
+
+preflight() {
+	conduit="$1"
+	case "$conduit" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+	tr '\000' '\n' </proc/device-tree/compatible | grep -Fxq tplink,archer-ax23-v2 || return 1
+	[ -r /lib/firmware/qca-nss0-retail-12.2.bin ] || return 1
+	[ "$(basename "$(readlink -f "/sys/class/net/$conduit/device/of_node")")" = ethernet@39d00000 ] || return 1
+	[ "$(cat "/sys/class/net/$conduit/dsa/tagging")" = rtl8365mb-8021q ] || return 1
+	[ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] || return 1
+	case "$(tty)" in /dev/ttyMSM*|/dev/ttyS*|/dev/console) ;; *) return 1 ;; esac
+	rules="$(nft list ruleset)" || return 1
+	if printf '%s\n' "$rules" | grep -Eq '^[[:space:]]*flowtable[[:space:]]'; then return 1; fi
+	for name in qca_dwmac_nss qca_nss_drv qca_dsa_nss qca_nss_vlan qca_nss_pppoe ecm; do
+		[ ! -d "/sys/module/$name" ] || return 1
+	done
+	for file in qca-dwmac-nss qca-nss-drv qca-dsa-nss qca-nss-vlan qca-nss-pppoe ecm; do
+		[ -r "$modules/$file.ko" ] || return 1
+	done
+}
+
+prepare_glue() {
+	modprobe nf_conntrack || return 1
+	modprobe pppoe || return 1
+	insmod "$modules/qca-dwmac-nss.ko" "ifmap=1:$conduit" || return 1
+	[ "$(cat "$debug/fw_mask")" = 0 ] || return 1
+}
+
+load_core() {
+	insmod "$modules/qca-nss-drv.ko" firmware=12.2 mem_profile=3 || return 1
+	if [ "$(cat "$debug/fw_mask")" != 0 ] ||
+	   [ "$(cat /sys/module/qca_nss_drv/parameters/firmware_line)" != 0 ]; then
+		phase=claim
+		return 1
+	fi
+}
+
+claim_port() {
+	printf '0x2\n' >"$debug/fw_mask" || return 1
+	i=0
+	while [ "$i" -lt 15 ]; do
+		if grep -Fq "phys_if 1: started dev=$conduit " "$debug/status" &&
+		   [ "$(cat /sys/module/qca_nss_drv/parameters/firmware_line)" = 1202 ]; then
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	return 1
+}
+
+load_clients() {
+	insmod "$modules/qca-nss-vlan.ko" || return 1
+	insmod "$modules/qca-nss-pppoe.ko" || return 1
+	insmod "$modules/qca-dsa-nss.ko"
+}
+
+load_ecm() {
+	insmod "$modules/ecm.ko" front_end_selection=1 || return 1
+	[ -d /sys/kernel/debug/ecm ]
+}
+
+rollback_before_claim() {
+	if [ -d /sys/module/qca_nss_drv ]; then rmmod qca_nss_drv || return 1; fi
+	if [ -d /sys/module/qca_dwmac_nss ]; then rmmod qca_dwmac_nss || return 1; fi
+}
+
+contain_after_claim() {
+	if [ -d /sys/module/ecm ]; then rmmod ecm || :; fi
+	# A mask write or module unload cannot prove firmware DMA has stopped.
+	ip link set dev "$conduit" down
+}
+
+arm() {
+	preflight "$1" || return 1
+	phase=preclaim
+	trap 'exit 1' HUP INT TERM
+	trap 'finish_arm' EXIT
+	prepare_glue || return 1
+	load_core || return 1
+	phase=claim
+	claim_port || return 1
+	load_clients || return 1
+	load_ecm || return 1
+	printf 'active\n' >"$state" || return 1
+	phase=done
+}
+
+finish_arm() {
+	trap - EXIT
+	case "$phase" in
+	preclaim)
+		if ! rollback_before_claim; then
+			printf 'reboot-required\n' >"$state"
+		fi
+		;;
+	claim)
+		printf 'reboot-required\n' >"$state"
+		if ! contain_after_claim; then
+			echo 'Port containment failed. Isolate the link at the bench.' >&2
+		fi
+		;;
+	esac
+}
+
+if [ "${0##*/}" = ax23-nss-arm ]; then
+	[ "$#" -eq 2 ] && [ "$1" = arm ] || exit 2
+	[ "$(id -u)" -eq 0 ] || exit 2
+	umask 077
+	[ ! -e "$state" ] || exit 1
+	mkdir /run/ax23-nss.lock || exit 1
+	# Keep the boot-local lock after every attempt. A fresh boot is required
+	# before retrying, including after a partially successful module load.
+	arm "$2"
+fi

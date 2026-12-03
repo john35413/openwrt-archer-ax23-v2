@@ -1,0 +1,5465 @@
+diff --git a/arch/arm64/boot/dts/qcom/ipq5018.dtsi b/arch/arm64/boot/dts/qcom/ipq5018.dtsi
+index 1cb58ea..b669a0c 100644
+--- a/arch/arm64/boot/dts/qcom/ipq5018.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq5018.dtsi
+@@ -131,6 +131,11 @@
+ 		#size-cells = <2>;
+ 		ranges;
+ 
++		nss_region: memory@40000000 {
++			reg = <0x0 0x40000000 0x0 0x1000000>;
++			no-map;
++		};
++
+ 		tz_apps@4a400000 {
+ 			reg = <0x0 0x4a400000 0x0 0x400000>;
+ 			no-map;
+diff --git a/drivers/clk/qcom/gcc-ipq5018.c b/drivers/clk/qcom/gcc-ipq5018.c
+index 3e3680c..da82401 100644
+--- a/drivers/clk/qcom/gcc-ipq5018.c
++++ b/drivers/clk/qcom/gcc-ipq5018.c
+@@ -2890,7 +2890,7 @@ static struct clk_branch gcc_ubi0_core_clk = {
+ 				&ubi0_core_clk_src.clkr.hw,
+ 			},
+ 			.num_parents = 1,
+-			.flags = CLK_SET_RATE_PARENT,
++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
+ 			.ops = &clk_branch2_ops,
+ 		},
+ 	},
+diff --git a/drivers/net/dsa/realtek/rtl8365mb_main.c b/drivers/net/dsa/realtek/rtl8365mb_main.c
+index 1291de5..e83a1ea 100644
+--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
+@@ -99,6 +99,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bitops.h>
++#include <linux/dsa/8021q.h>
+ #include <linux/interrupt.h>
+ #include <linux/irqdomain.h>
+ #include <linux/mii.h>
+@@ -976,6 +977,7 @@ struct rtl8365mb_port {
+  * struct rtl8365mb - driver private data
+  * @priv: pointer to parent realtek_priv data
+  * @irq: registered IRQ or zero
++ * @tag_proto: the tag protocol in use, see rtl8365mb_change_tag_protocol()
+  * @chip_info: chip-specific info about the attached switch
+  * @cpu: CPU tagging and CPU port configuration for this chip
+  * @mib_lock: prevent concurrent reads of MIB counters
+@@ -996,12 +998,37 @@ struct rtl8365mb_port {
+  * @sds_relatch_armed: pcs_config() set up 2500base-x; the re-latch work may run
+  * @sds_conduit_up: the conduit of the CPU port that carries the SerDes (port 6)
+  *		    is admin and oper up
++ * @sds_defer_needed: the SerDes bring-up is held back until the conduit behind
++ *                    the SerDes CPU port is up, see
++ *                    rtl8365mb_sds_defer_needed() (family C)
++ * @sds_deferred: a bring-up requested by pcs_config() is pending
++ * @sds_link_deferred: pcs_link_up() was called while the bring-up was pending
++ * @sds_interface: interface mode of the pending pcs_config() request
++ * @sds_speed: speed of the pending pcs_link_up()
++ * @sds_duplex: duplex of the pending pcs_link_up()
+  *
+  * Private data for this driver.
+  */
+ struct rtl8365mb {
+ 	struct realtek_priv *priv;
+ 	int irq;
++	enum dsa_tag_protocol tag_proto;
++	/* The PVID a port carries under the rtl8365mb-8021q tagger: its
++	 * tag_8021q VLAN (standalone, or the VLAN of a VLAN-unaware bridge)
++	 * or, while it sits in a VLAN-aware bridge, that bridge's. One
++	 * register holds it, rtl8365mb_commit_pvid() picks.
++	 */
++	u16 tag_8021q_pvid[RTL8365MB_MAX_NUM_PORTS];
++	u16 bridge_pvid[RTL8365MB_MAX_NUM_PORTS];
++	/* What the driver put into the VLAN table for a user port under the
++	 * rtl8365mb-8021q tagger, next to the tag_8021q VLANs: the VLANs of
++	 * the VLAN-aware bridge the port is in, and those of its 802.1Q
++	 * uppers. A VLAN-unaware bridge has VLANs in its configuration too,
++	 * but they never get into the table, so which VID is taken and what
++	 * a delete has to remove is read from here, not from the bridge.
++	 */
++	unsigned long bridge_vlans[RTL8365MB_MAX_NUM_PORTS][BITS_TO_LONGS(VLAN_N_VID)];
++	unsigned long upper_vlans[RTL8365MB_MAX_NUM_PORTS][BITS_TO_LONGS(VLAN_N_VID)];
+ 	const struct rtl8365mb_chip_info *chip_info;
+ 	struct rtl8365mb_cpu cpu;
+ 	struct mutex mib_lock;
+@@ -1016,6 +1043,12 @@ struct rtl8365mb {
+ 	u32 sds_misc_target_val;
+ 	bool sds_relatch_armed;
+ 	bool sds_conduit_up;
++	bool sds_defer_needed;
++	bool sds_deferred;
++	bool sds_link_deferred;
++	phy_interface_t sds_interface;
++	int sds_speed;
++	int sds_duplex;
+ };
+ 
+ #define pcs_to_rtl8365mb(_pcs) container_of((_pcs), struct rtl8365mb, pcs)
+@@ -1557,28 +1590,30 @@ static int rtl8365mb_sds_relatch_restore(struct rtl8365mb *mb)
+ 	return ret;
+ }
+ 
+-static int rtl8365mb_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+-				phy_interface_t interface,
+-				const unsigned long *advertising,
+-				bool permit_pause_to_mac)
++/* The hardware half of pcs_config(): tune and mux the SerDes for the
++ * interface mode, take it out of reset and clear the data path. It runs from
++ * rtl8365mb_pcs_config(), or from rtl8365mb_conduit_state_change() when the
++ * bring-up was held back, in both cases with sds_cfg_lock held.
++ */
++static int rtl8365mb_sds_config(struct rtl8365mb *mb, phy_interface_t interface)
+ {
+ 	const struct rtl8365mb_jam_tbl_entry *sds_jam;
+ 	const int id = RTL8365MB_SDS_EXT_INTERFACE_ID;
+-	struct rtl8365mb *mb = pcs_to_rtl8365mb(pcs);
+ 	struct realtek_priv *priv = mb->priv;
+ 	size_t sds_jam_size;
+ 	u32 misc_mask;
+ 	u32 misc_val;
+ 	u32 sds_mode;
+ 	u8 sds_index;
++	bool parked;
+ 	bool is_d;
+ 	u16 val;
+ 	int ret;
+ 	int i;
+ 
+-	is_d = rtl8365mb_get_family(priv) == RTL8365MB_FAMILY_D;
++	lockdep_assert_held(&mb->sds_cfg_lock);
+ 
+-	guard(mutex)(&mb->sds_cfg_lock);
++	is_d = rtl8365mb_get_family(priv) == RTL8365MB_FAMILY_D;
+ 
+ 	/* Cancel any in-flight re-latch edge before touching SDS_MISC: the
+ 	 * work parks SDS_MISC and restores the target value after a sleep, so
+@@ -1671,6 +1706,24 @@ static int rtl8365mb_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 		misc_val  = (sds_mode == RTL8365MB_EXT_PORT_MODE_SGMII) ?
+ 			    RTL8365MB_SDS_MISC_MAC8_SEL_SGMII_MASK :
+ 			    RTL8365MB_SDS_MISC_MAC8_SEL_HSGMII_MASK;
++
++		/* Where the bring-up is held back, park the mux first: the
++		 * receiver latches on the DISABLE -> mode edge, so a bring-up
++		 * run on a mux that already holds the mode - the deferred one
++		 * after a first pcs_config() - would otherwise be a write that
++		 * update_bits skips, and produce no edge at all. Other boards
++		 * keep the plain update below.
++		 */
++		if (mb->sds_defer_needed) {
++			ret = regmap_update_bits_check(priv->map,
++						       RTL8365MB_SDS_MISC_REG,
++						       misc_mask, 0, &parked);
++			if (ret)
++				return ret;
++
++			if (parked)
++				usleep_range(20000, 21000);
++		}
+ 	}
+ 
+ 	ret = regmap_update_bits(priv->map, RTL8365MB_SDS_MISC_REG,
+@@ -1750,6 +1803,134 @@ static int rtl8365mb_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 	return 0;
+ }
+ 
++/* The CPU port behind the SerDes external interface, or NULL when the SerDes
++ * is not a CPU port on this board - nothing to wait for then.
++ */
++static struct dsa_port *rtl8365mb_sds_cpu_port(struct rtl8365mb *mb)
++{
++	struct dsa_switch *ds = &mb->priv->ds;
++	int i;
++
++	for (i = 0; i < RTL8365MB_MAX_NUM_EXTINTS; i++) {
++		const struct rtl8365mb_extint *extint =
++			&mb->chip_info->extints[i];
++
++		/* Match the SerDes interface by what it can carry rather than
++		 * by its id: the id indexes the chip's digital interface, and
++		 * nothing ties the SerDes to a particular one.
++		 */
++		if (!(extint->supported_interfaces &
++		      (RTL8365MB_PHY_INTERFACE_MODE_SGMII |
++		       RTL8365MB_PHY_INTERFACE_MODE_HSGMII)))
++			continue;
++
++		if (!dsa_is_cpu_port(ds, extint->port))
++			return NULL;
++
++		return dsa_to_port(ds, extint->port);
++	}
++
++	return NULL;
++}
++
++/* Bring the family C SerDes up only once the conduit is up.
++ *
++ * phylink configures the switch end of a SerDes CPU port as soon as the
++ * switch is set up, seconds before the conduit MAC configures its own end.
++ * On an IPQ5018 conduit that later step resets the UNIPHY analog PLL and
++ * recalibrates it, and a switch receiver that latched on a far end which was
++ * not there yet sometimes comes out of it counting nothing or FCS errors
++ * only (TP-Link Archer AX55 v1 and Mercusys MR80X v2, both RTL8367S on a
++ * 2500base-x trunk). The vendor bootloader avoids this by bringing the SoC
++ * end up first and the switch end afterwards; this does the same. When the
++ * conduit is not up at pcs_config() time the bring-up is recorded and run
++ * from rtl8365mb_conduit_state_change() once DSA reports the conduit
++ * operational, which is after its MAC and PCS are configured. Nothing needs
++ * the trunk before then.
++ *
++ * This has only been seen with an IPQ5018 GMAC as the conduit, so the
++ * bring-up is held back only there; other boards keep the current order.
++ * Family D has its own answer to the far end coming up late, the re-latch
++ * work, which also starts from conduit_state_change().
++ */
++static bool rtl8365mb_sds_defer_needed(struct rtl8365mb *mb)
++{
++	struct dsa_port *dp;
++	struct net_device *conduit;
++
++	if (rtl8365mb_get_family(mb->priv) == RTL8365MB_FAMILY_D)
++		return false;
++
++	dp = rtl8365mb_sds_cpu_port(mb);
++	conduit = dp ? dp->conduit : NULL;
++
++	return conduit && conduit->dev.parent &&
++	       of_device_is_compatible(conduit->dev.parent->of_node,
++				       "qcom,ipq5018-gmac");
++}
++
++static int rtl8365mb_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
++				phy_interface_t interface,
++				const unsigned long *advertising,
++				bool permit_pause_to_mac)
++{
++	struct rtl8365mb *mb = pcs_to_rtl8365mb(pcs);
++	struct dsa_port *dp;
++
++	guard(mutex)(&mb->sds_cfg_lock);
++
++	mb->sds_link_deferred = false;
++	dp = mb->sds_defer_needed ? rtl8365mb_sds_cpu_port(mb) : NULL;
++	/* Same predicate DSA uses for the operational flag that drives
++	 * conduit_state_change(), so the two can never disagree.
++	 */
++	if (dp && !dsa_port_conduit_is_operational(dp)) {
++		mb->sds_interface = interface;
++		mb->sds_deferred = true;
++		dev_dbg(mb->priv->dev, "SerDes bring-up held until %s is up\n",
++			dp->conduit->name);
++		return 0;
++	}
++
++	mb->sds_deferred = false;
++	return rtl8365mb_sds_config(mb, interface);
++}
++
++static void rtl8365mb_sds_link_up(struct rtl8365mb *mb, int speed, int duplex);
++
++/* The held back family C bring-up, run once the conduit is up. Called with
++ * sds_cfg_lock held.
++ */
++static void rtl8365mb_sds_deferred_bringup(struct rtl8365mb *mb,
++					   const struct net_device *conduit)
++{
++	struct realtek_priv *priv = mb->priv;
++	struct dsa_port *dp;
++	int ret;
++
++	dp = rtl8365mb_sds_cpu_port(mb);
++	if (!mb->sds_deferred || !dp || dp->conduit != conduit)
++		return;
++
++	/* On failure the bring-up stays pending, so it is tried again the
++	 * next time the conduit comes up.
++	 */
++	ret = rtl8365mb_sds_config(mb, mb->sds_interface);
++	if (ret) {
++		dev_err(priv->dev, "SerDes bring-up after %s link up failed: %pe\n",
++			conduit->name, ERR_PTR(ret));
++		return;
++	}
++
++	if (mb->sds_link_deferred)
++		rtl8365mb_sds_link_up(mb, mb->sds_speed, mb->sds_duplex);
++	mb->sds_deferred = false;
++	mb->sds_link_deferred = false;
++
++	dev_info(priv->dev, "SerDes brought up after %s link up\n",
++		 conduit->name);
++}
++
+ static void rtl8365mb_conduit_state_change(struct dsa_switch *ds,
+ 					   const struct net_device *conduit,
+ 					   bool operational)
+@@ -1758,8 +1939,14 @@ static void rtl8365mb_conduit_state_change(struct dsa_switch *ds,
+ 	struct realtek_priv *priv = ds->priv;
+ 	struct rtl8365mb *mb = priv->chip_data;
+ 
+-	if (rtl8365mb_get_family(priv) != RTL8365MB_FAMILY_D)
++	if (rtl8365mb_get_family(priv) != RTL8365MB_FAMILY_D) {
++		if (!operational || !mb->sds_defer_needed)
++			return;
++
++		guard(mutex)(&mb->sds_cfg_lock);
++		rtl8365mb_sds_deferred_bringup(mb, conduit);
+ 		return;
++	}
+ 
+ 	/* The chip can have two CPU ports (SerDes on port 6, RGMII on
+ 	 * port 7) and DSA reports every conduit. Only the one behind the
+@@ -2013,12 +2200,11 @@ static void rtl8365mb_pcs_get_state(struct phylink_pcs *pcs,
+ 	}
+ }
+ 
+-static void rtl8365mb_pcs_link_up(struct phylink_pcs *pcs,
+-				  unsigned int neg_mode,
+-				  phy_interface_t interface, int speed,
+-				  int duplex)
++/* The hardware half of pcs_link_up(): force the SerDes link parameters.
++ * Held back together with rtl8365mb_sds_config() while the conduit is not up.
++ */
++static void rtl8365mb_sds_link_up(struct rtl8365mb *mb, int speed, int duplex)
+ {
+-	struct rtl8365mb *mb = pcs_to_rtl8365mb(pcs);
+ 	struct realtek_priv *priv = mb->priv;
+ 	u32 mask = RTL8365MB_SDS_MISC_SGMII_FDUP_MASK |
+ 		   RTL8365MB_SDS_MISC_SGMII_LINK_MASK |
+@@ -2067,12 +2253,38 @@ static void rtl8365mb_pcs_link_up(struct phylink_pcs *pcs,
+ 	}
+ }
+ 
++static void rtl8365mb_pcs_link_up(struct phylink_pcs *pcs,
++				  unsigned int neg_mode,
++				  phy_interface_t interface, int speed,
++				  int duplex)
++{
++	struct rtl8365mb *mb = pcs_to_rtl8365mb(pcs);
++
++	if (mb->sds_defer_needed) {
++		guard(mutex)(&mb->sds_cfg_lock);
++
++		if (mb->sds_deferred) {
++			mb->sds_speed = speed;
++			mb->sds_duplex = duplex;
++			mb->sds_link_deferred = true;
++			return;
++		}
++	}
++
++	rtl8365mb_sds_link_up(mb, speed, duplex);
++}
++
+ static void rtl8365mb_pcs_disable(struct phylink_pcs *pcs)
+ {
+ 	struct rtl8365mb *mb = pcs_to_rtl8365mb(pcs);
+ 
+-	if (rtl8365mb_get_family(mb->priv) != RTL8365MB_FAMILY_D)
++	if (rtl8365mb_get_family(mb->priv) != RTL8365MB_FAMILY_D) {
++		guard(mutex)(&mb->sds_cfg_lock);
++
++		mb->sds_deferred = false;
++		mb->sds_link_deferred = false;
+ 		return;
++	}
+ 
+ 	guard(mutex)(&mb->sds_cfg_lock);
+ 
+@@ -2477,6 +2689,92 @@ static void rtl8365mb_port_stp_state_set(struct dsa_switch *ds, int port,
+ 			   val << RTL8365MB_MSTI_CTRL_PORT_STATE_OFFSET(port));
+ }
+ 
++/* The rtl8365mb-8021q tagger: the switch talks to the CPU port in plain
++ * 802.1Q. A standalone port carries its tag_8021q VID as PVID, the ports
++ * of a bridge share the bridge's VID, and the CPU port is a tagged member
++ * of all of them. The CPU tag is off, so the conduit sees VLAN frames and
++ * nothing else.
++ */
++static bool rtl8365mb_is_8021q(struct realtek_priv *priv)
++{
++	struct rtl8365mb *mb = priv->chip_data;
++
++	return mb->tag_proto == DSA_TAG_PROTO_RTL8365MB_8021Q;
++}
++
++/* Under the tagger a port has two candidate PVIDs: its tag_8021q VLAN,
++ * and the PVID of the VLAN-aware bridge it may sit in. The register holds
++ * one; @vlan_aware says which applies - the caller knows the state being
++ * set, dp->vlan_filtering may still hold the old one.
++ */
++static int rtl8365mb_commit_pvid(struct dsa_switch *ds, int port,
++				 bool vlan_aware)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8365mb *mb = priv->chip_data;
++	u16 pvid;
++	int ret;
++
++	pvid = vlan_aware ? mb->bridge_pvid[port] : mb->tag_8021q_pvid[port];
++
++	/* No PVID yet (a bridge's VLANs come after vlan_filtering): the
++	 * register keeps what it has until one arrives.
++	 */
++	if (!pvid)
++		return 0;
++
++	mutex_lock(&priv->vlan_lock);
++	ret = rtl8365mb_vlan_pvid_port_set(ds, port, pvid, NULL);
++	mutex_unlock(&priv->vlan_lock);
++
++	return ret;
++}
++
++/* Is this VID a VLAN of a VLAN-aware bridge that @port is not in? The
++ * tagger picks the bridge by the VID alone, so one VID cannot serve two.
++ * Asked of the VLAN table, not of the bridges: a VLAN-unaware bridge has
++ * VLANs too (the default PVID on every port), but none of them is on the
++ * wire.
++ */
++static bool rtl8365mb_vlan_in_other_bridge(struct dsa_switch *ds, int port,
++					   u16 vid)
++{
++	struct dsa_port *dp = dsa_to_port(ds, port), *other;
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8365mb *mb = priv->chip_data;
++
++	dsa_switch_for_each_user_port(other, ds) {
++		if (other->index == port || dsa_port_bridge_same(dp, other))
++			continue;
++		if (test_bit(vid, mb->bridge_vlans[other->index]))
++			return true;
++	}
++
++	return false;
++}
++
++/* An 802.1Q upper of a port is delivered by its VID, so the VID must not
++ * belong to a VLAN-aware bridge on another port. The core only checks the
++ * bridge this port is in.
++ */
++static int rtl8365mb_port_prechangeupper(struct dsa_switch *ds, int port,
++					 struct netdev_notifier_changeupper_info *info)
++{
++	struct net_device *upper = info->upper_dev;
++
++	if (!rtl8365mb_is_8021q(ds->priv) || !info->linking ||
++	    !is_vlan_dev(upper))
++		return 0;
++
++	if (rtl8365mb_vlan_in_other_bridge(ds, port, vlan_dev_vlan_id(upper))) {
++		NL_SET_ERR_MSG_MOD(info->info.extack,
++				   "VID is a VLAN of a VLAN-aware bridge on another port");
++		return -EBUSY;
++	}
++
++	return 0;
++}
++
+ static int rtl8365mb_port_set_transparent(struct realtek_priv *priv,
+ 					  int igr_port, int egr_port,
+ 					  bool enable)
+@@ -2522,6 +2820,10 @@ rtl8365mb_port_set_vlan_egress_mode(struct realtek_priv *priv, int port,
+ 			RTL8365MB_PORT_MISC_CFG_VLAN_EGRESS_MODE_MASK, val);
+ }
+ 
++static int rtl8365mb_bridge_vlans_install(struct dsa_switch *ds, int port,
++					  struct netlink_ext_ack *extack);
++static void rtl8365mb_bridge_vlans_purge(struct dsa_switch *ds, int port);
++
+ static int rtl8365mb_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 					 bool vlan_filtering,
+ 					 struct netlink_ext_ack *extack)
+@@ -2537,6 +2839,35 @@ static int rtl8365mb_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 	dev_dbg(priv->dev, "port %d: %s VLAN filtering\n", port,
+ 		vlan_filtering ? "enable" : "disable");
+ 
++	/* With the rtl8365mb-8021q tagger the VLAN setup is the tagger's:
++	 * membership decides, the untag masks strip on the way out, and
++	 * the transparent mode that a VLAN-unaware port normally gets would
++	 * let frames out of the CPU port untagged - nothing of that
++	 * changes here. What a VLAN-aware bridge changes is whose PVID the
++	 * port carries and that its VLANs are in the table, next to the
++	 * tagger's own; the tagger delivers a frame in one of them to the
++	 * bridge by the VID (tag_rtl8365mb_8021q.c). They come through
++	 * rtl8365mb_port_vlan_add() while the bridge is VLAN-aware, and
++	 * from the bridge's configuration when it becomes so.
++	 */
++	if (rtl8365mb_is_8021q(priv)) {
++		if (vlan_filtering) {
++			ret = rtl8365mb_bridge_vlans_install(ds, port, extack);
++			if (ret)
++				return ret;
++
++			return rtl8365mb_commit_pvid(ds, port, true);
++		}
++
++		ret = rtl8365mb_commit_pvid(ds, port, false);
++		if (ret)
++			return ret;
++
++		rtl8365mb_bridge_vlans_purge(ds, port);
++
++		return 0;
++	}
++
+ 	ret = rtl8365mb_vlan_port_get_framefilter(priv, port,
+ 						  &prev_accepted_frame);
+ 	if (ret) {
+@@ -2632,26 +2963,57 @@ undo_transparent:
+ 	return ret;
+ }
+ 
+-static int rtl8365mb_port_vlan_add(struct dsa_switch *ds, int port,
+-				   const struct switchdev_obj_port_vlan *vlan,
+-				   struct netlink_ext_ack *extack)
++/* The 802.1Q upper of @dev with this VID, looking at @dev's own uppers
++ * only: __vlan_find_dev_deep_rcu() climbs from a port that has no VLAN
++ * state of its own to its bridge, and would answer with the bridge's L3
++ * VLAN interface (br-lan.10) for every port of a VLAN-aware bridge.
++ */
++static struct net_device *rtl8365mb_vlan_upper_of(struct net_device *dev, u16 vid)
+ {
+-	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
+-	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
+-	u16 pvid_vid;
+-	struct realtek_priv *priv = ds->priv;
+-	int ret;
++	struct net_device *upper;
++	struct list_head *iter;
++
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		if (is_vlan_dev(upper) &&
++		    vlan_dev_vlan_proto(upper) == htons(ETH_P_8021Q) &&
++		    vlan_dev_vlan_id(upper) == vid)
++			return upper;
++	}
+ 
+-	dev_dbg(priv->dev, "add VLAN %d on port %d, %s, %s\n",
+-		vlan->vid, port, untagged ? "untagged" : "tagged",
+-		pvid ? "PVID" : "no PVID");
++	return NULL;
++}
+ 
+-	/* VID == 0 is reserved in this driver */
+-	if (vlan->vid == 0) {
+-		NL_SET_ERR_MSG_MOD(extack,
+-				   "VLAN 0 is reserved by this driver");
+-		return -EOPNOTSUPP;
++/* Does another user port already have an 802.1Q upper with this VID? */
++static bool rtl8365mb_vlan_upper_elsewhere(struct dsa_switch *ds, int port,
++					   u16 vid)
++{
++	struct dsa_port *dp;
++	bool found = false;
++
++	rcu_read_lock();
++	dsa_switch_for_each_user_port(dp, ds) {
++		if (dp->index == port || !dp->user)
++			continue;
++		if (rtl8365mb_vlan_upper_of(dp->user, vid)) {
++			found = true;
++			break;
++		}
+ 	}
++	rcu_read_unlock();
++
++	return found;
++}
++
++/* The VLAN goes into the table, and into the PVID register if it is one */
++static int rtl8365mb_port_vlan_commit(struct dsa_switch *ds, int port,
++				      const struct switchdev_obj_port_vlan *vlan,
++				      struct netlink_ext_ack *extack)
++{
++	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8365mb *mb = priv->chip_data;
++	u16 pvid_vid;
++	int ret;
+ 
+ 	mutex_lock(&priv->vlan_lock);
+ 
+@@ -2677,6 +3039,12 @@ static int rtl8365mb_port_vlan_add(struct dsa_switch *ds, int port,
+ 	if (ret)
+ 		goto undo_set_pvid;
+ 
++	/* The PVID of a VLAN-aware bridge: remembered next to the
++	 * tag_8021q one, so vlan_filtering can switch between them.
++	 */
++	if (pvid && rtl8365mb_is_8021q(priv))
++		mb->bridge_pvid[port] = vlan->vid;
++
+ 	ret = 0;
+ 	goto out_unlock;
+ 
+@@ -2695,22 +3063,13 @@ out_unlock:
+ 	return ret;
+ }
+ 
+-static int rtl8365mb_port_vlan_del(struct dsa_switch *ds, int port,
+-				   const struct switchdev_obj_port_vlan *vlan)
++/* The VLAN leaves the table, and the PVID register if it sits there */
++static int rtl8365mb_port_vlan_uncommit(struct dsa_switch *ds, int port,
++					const struct switchdev_obj_port_vlan *vlan)
+ {
+-	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
+-	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
+ 	struct realtek_priv *priv = ds->priv;
+ 	int ret;
+ 
+-	dev_dbg(priv->dev, "del VLAN %d on port %d, %s, %s\n",
+-		vlan->vid, port, untagged ? "untagged" : "tagged",
+-		pvid ? "PVID" : "no PVID");
+-
+-	/* VID == 0 is reserved in this driver */
+-	if (vlan->vid == 0)
+-		return -EOPNOTSUPP;
+-
+ 	mutex_lock(&priv->vlan_lock);
+ 	ret = rtl8365mb_vlan_pvid_port_clear(ds, port, vlan->vid);
+ 	if (ret)
+@@ -2727,42 +3086,276 @@ out_unlock:
+ 	return ret;
+ }
+ 
+-/* VLAN support is always enabled in the switch.
+- *
+- * Standalone forwarding relies on transparent VLAN mode combined with per-port
+- * isolation masks restricting egress to CPU ports only.
+- *
+- */
+-static int rtl8365mb_vlan_setup(struct dsa_switch *ds)
++static int rtl8365mb_port_vlan_add(struct dsa_switch *ds, int port,
++				   const struct switchdev_obj_port_vlan *vlan,
++				   struct netlink_ext_ack *extack)
+ {
++	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
++	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
++	/* A VLAN of a bridge names the bridge or its port; the VLAN of an
++	 * 802.1Q upper of the port comes from the core with neither.
++	 */
++	bool bridge_vlan = vlan->obj.orig_dev;
++	struct switchdev_obj_port_vlan cpu_vlan;
+ 	struct realtek_priv *priv = ds->priv;
+-	struct dsa_port *dp;
++	struct rtl8365mb *mb = priv->chip_data;
+ 	int ret;
+ 
+-	dsa_switch_for_each_available_port(dp, ds) {
+-		/* Start every port with the neutral PVID */
+-		ret = rtl8365mb_vlan_port_reset_pvid(priv, dp->index);
+-		if (ret) {
+-			dev_err(priv->dev,
+-				"Failed to reset PVID on port %d\n",
+-				dp->index);
+-			return ret;
+-		}
++	dev_dbg(priv->dev, "add VLAN %d on port %d, %s, %s\n",
++		vlan->vid, port, untagged ? "untagged" : "tagged",
++		pvid ? "PVID" : "no PVID");
+ 
+-		/* Disable vlan-filtering for all ports */
+-		ret = rtl8365mb_port_vlan_filtering(ds, dp->index, false, NULL);
+-		if (ret) {
+-			dev_err(priv->dev,
+-				"Failed to disable vlan filtering on port %d\n",
+-				dp->index);
+-			return ret;
+-		}
++	/* VID == 0 is reserved in this driver */
++	if (vlan->vid == 0) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "VLAN 0 is reserved by this driver");
++		return -EOPNOTSUPP;
+ 	}
+ 
+-	/* VLAN is always enabled. */
+-	ret = regmap_update_bits(priv->map, RTL8365MB_VLAN_CTRL_REG,
+-				 RTL8365MB_VLAN_CTRL_EN_MASK,
+-				 FIELD_PREP(RTL8365MB_VLAN_CTRL_EN_MASK, 1));
++	if (rtl8365mb_is_8021q(priv)) {
++		if (vid_is_dsa_8021q(vlan->vid)) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "Range 3072-4095 reserved for dsa_8021q operation");
++			return -EBUSY;
++		}
++
++		if (dsa_is_cpu_port(ds, port)) {
++			/* The CPU port is a tagged member of every VLAN the
++			 * user ports carry - the tagger reads the VID - and
++			 * has no PVID of its own. A VLAN-unaware bridge's
++			 * replay (VID 1) lands here too and carries nothing.
++			 */
++			cpu_vlan = *vlan;
++			cpu_vlan.flags &= ~(BRIDGE_VLAN_INFO_PVID |
++					    BRIDGE_VLAN_INFO_UNTAGGED);
++			vlan = &cpu_vlan;
++		} else if (bridge_vlan &&
++			   !dsa_port_is_vlan_filtering(dsa_to_port(ds, port))) {
++			/* A VLAN-unaware bridge still hands its VLANs over
++			 * (VID 1, PVID, untagged, by default; any other the
++			 * user adds). They stay in software here - the
++			 * tag_8021q VIDs do the port separation. Should the
++			 * bridge turn VLAN-aware,
++			 * rtl8365mb_port_vlan_filtering() fetches them.
++			 */
++			return 0;
++		} else if (rtl8365mb_vlan_upper_elsewhere(ds, port, vlan->vid)) {
++			/* A VLAN-aware bridge's VLANs go in as they are, PVID
++			 * and untagged included; the tagger delivers by the
++			 * VID, so the VID may span the bridge's ports but not
++			 * reach beyond the bridge.
++			 *
++			 * The VLAN of an 802.1Q upper of the port (wan.35)
++			 * goes in as well, whatever the port is part of: the
++			 * port and the CPU port become tagged members, and
++			 * the tagger carries that tag as it is. One such VLAN
++			 * belongs to one port only, or the receive side could
++			 * not tell whose upper it is.
++			 */
++			NL_SET_ERR_MSG_MOD(extack,
++					   "VID is already an 802.1Q upper of another port");
++			return -EBUSY;
++		} else if (rtl8365mb_vlan_in_other_bridge(ds, port, vlan->vid)) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "VID is already a VLAN of another VLAN-aware bridge");
++			return -EBUSY;
++		}
++	}
++
++	ret = rtl8365mb_port_vlan_commit(ds, port, vlan, extack);
++	if (ret)
++		return ret;
++
++	if (rtl8365mb_is_8021q(priv) && dsa_is_user_port(ds, port))
++		__set_bit(vlan->vid, bridge_vlan ? mb->bridge_vlans[port] :
++						   mb->upper_vlans[port]);
++
++	return 0;
++}
++
++static int rtl8365mb_port_vlan_del(struct dsa_switch *ds, int port,
++				   const struct switchdev_obj_port_vlan *vlan)
++{
++	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
++	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
++	struct realtek_priv *priv = ds->priv;
++
++	dev_dbg(priv->dev, "del VLAN %d on port %d, %s, %s\n",
++		vlan->vid, port, untagged ? "untagged" : "tagged",
++		pvid ? "PVID" : "no PVID");
++
++	/* VID == 0 is reserved in this driver */
++	if (vlan->vid == 0)
++		return -EOPNOTSUPP;
++
++	/* See rtl8365mb_port_vlan_add(): nothing was installed for the
++	 * tag_8021q range, nor for a VLAN-unaware bridge's VLANs on a user
++	 * port. A user port loses what it was given and nothing else; a
++	 * VLAN-aware bridge's PVID is forgotten here.
++	 */
++	if (rtl8365mb_is_8021q(priv)) {
++		struct rtl8365mb *mb = priv->chip_data;
++
++		if (vid_is_dsa_8021q(vlan->vid))
++			return 0;
++
++		if (dsa_is_user_port(ds, port)) {
++			bool bridge_vlan = vlan->obj.orig_dev;
++			unsigned long *vlans;
++
++			vlans = bridge_vlan ? mb->bridge_vlans[port] :
++					      mb->upper_vlans[port];
++			if (!test_bit(vlan->vid, vlans))
++				return 0;
++			__clear_bit(vlan->vid, vlans);
++
++			if (bridge_vlan && mb->bridge_pvid[port] == vlan->vid)
++				mb->bridge_pvid[port] = 0;
++		}
++	}
++
++	return rtl8365mb_port_vlan_uncommit(ds, port, vlan);
++}
++
++/* Does the bridge have this VLAN on the port? */
++static bool rtl8365mb_port_bridge_vlan(struct dsa_port *dp, u16 vid,
++				       struct bridge_vlan_info *vinfo)
++{
++	bool found;
++
++	rcu_read_lock();
++	found = !br_vlan_get_info_rcu(dp->user, vid, vinfo);
++	rcu_read_unlock();
++
++	return found;
++}
++
++/* The bridge of @port stops being VLAN-aware, or the port is on its way
++ * out of it: its VLANs leave the table. The VLANs of the port's 802.1Q
++ * uppers are the core's to remove.
++ */
++static void rtl8365mb_bridge_vlans_purge(struct dsa_switch *ds, int port)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8365mb *mb = priv->chip_data;
++	unsigned int vid;
++	int ret;
++
++	for_each_set_bit(vid, mb->bridge_vlans[port], VLAN_N_VID) {
++		struct switchdev_obj_port_vlan vlan = {
++			.vid = vid,
++		};
++
++		ret = rtl8365mb_port_vlan_uncommit(ds, port, &vlan);
++		if (ret)
++			dev_err(priv->dev,
++				"Failed to delete VLAN %u from port %d (%d)\n",
++				vid, port, ret);
++		__clear_bit(vid, mb->bridge_vlans[port]);
++	}
++
++	mb->bridge_pvid[port] = 0;
++}
++
++/* The bridge of @port turns VLAN-aware. Its VLANs stayed in software so
++ * far (rtl8365mb_port_vlan_add()), and no port_vlan_add will bring them
++ * now, so read them off the bridge: first whether another port already has
++ * one of them - over all ports of the bridge, so that the first port asked
++ * refuses before anything has changed - then put this port's into the
++ * table.
++ */
++static int rtl8365mb_bridge_vlans_install(struct dsa_switch *ds, int port,
++					  struct netlink_ext_ack *extack)
++{
++	struct dsa_port *dp = dsa_to_port(ds, port), *member;
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8365mb *mb = priv->chip_data;
++	struct bridge_vlan_info vinfo;
++	u16 vid;
++	int ret;
++
++	if (!dp->bridge || !dp->user)
++		return 0;
++
++	dsa_switch_for_each_user_port(member, ds) {
++		if (!member->user || !dsa_port_bridge_same(dp, member))
++			continue;
++
++		for (vid = 1; vid < VLAN_VID_MASK; vid++) {
++			if (!rtl8365mb_port_bridge_vlan(member, vid, &vinfo))
++				continue;
++			if (rtl8365mb_vlan_upper_elsewhere(ds, member->index, vid) ||
++			    rtl8365mb_vlan_in_other_bridge(ds, member->index, vid)) {
++				NL_SET_ERR_MSG_MOD(extack,
++						   "A VLAN of this bridge is in use on another port");
++				return -EBUSY;
++			}
++		}
++	}
++
++	for (vid = 1; vid < VLAN_VID_MASK; vid++) {
++		struct switchdev_obj_port_vlan vlan = {
++			.vid = vid,
++		};
++
++		if (!rtl8365mb_port_bridge_vlan(dp, vid, &vinfo))
++			continue;
++
++		vlan.flags = vinfo.flags & (BRIDGE_VLAN_INFO_PVID |
++					    BRIDGE_VLAN_INFO_UNTAGGED);
++		ret = rtl8365mb_port_vlan_commit(ds, port, &vlan, extack);
++		if (ret) {
++			dev_err(priv->dev,
++				"Failed to add VLAN %u to port %d (%d)\n",
++				vid, port, ret);
++			/* The PVID register may hold the bridge's by now */
++			rtl8365mb_bridge_vlans_purge(ds, port);
++			rtl8365mb_commit_pvid(ds, port, false);
++			return ret;
++		}
++
++		__set_bit(vid, mb->bridge_vlans[port]);
++	}
++
++	return 0;
++}
++
++/* VLAN support is always enabled in the switch.
++ *
++ * Standalone forwarding relies on transparent VLAN mode combined with per-port
++ * isolation masks restricting egress to CPU ports only.
++ *
++ */
++static int rtl8365mb_vlan_setup(struct dsa_switch *ds)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct dsa_port *dp;
++	int ret;
++
++	dsa_switch_for_each_available_port(dp, ds) {
++		/* Start every port with the neutral PVID */
++		ret = rtl8365mb_vlan_port_reset_pvid(priv, dp->index);
++		if (ret) {
++			dev_err(priv->dev,
++				"Failed to reset PVID on port %d\n",
++				dp->index);
++			return ret;
++		}
++
++		/* Disable vlan-filtering for all ports */
++		ret = rtl8365mb_port_vlan_filtering(ds, dp->index, false, NULL);
++		if (ret) {
++			dev_err(priv->dev,
++				"Failed to disable vlan filtering on port %d\n",
++				dp->index);
++			return ret;
++		}
++	}
++
++	/* VLAN is always enabled. */
++	ret = regmap_update_bits(priv->map, RTL8365MB_VLAN_CTRL_REG,
++				 RTL8365MB_VLAN_CTRL_EN_MASK,
++				 FIELD_PREP(RTL8365MB_VLAN_CTRL_EN_MASK, 1));
+ 	return ret;
+ }
+ 
+@@ -2828,6 +3421,19 @@ static int rtl8365mb_port_set_efid(struct realtek_priv *priv, int port,
+ 	if (rtl8365mb_get_family(priv) == RTL8365MB_FAMILY_D)
+ 		return 0;
+ 
++	/* The EFID of the port a frame came in on is part of the key its DA
++	 * is looked up with. With a CPU tag the host's frames name their
++	 * ports and are not looked up; under the 802.1Q tagger they are, from
++	 * the CPU port, which is in no bridge and keeps EFID 0. A bridge port
++	 * in the EFID of its bridge would learn its stations where the host's
++	 * frames never find them, and every frame from the host to a station
++	 * would be flooded. So everything stays in EFID 0 there: the bridges
++	 * are told apart by the VID, which a VLAN-unaware bridge has to
++	 * itself (its tag_8021q VLAN).
++	 */
++	if (rtl8365mb_is_8021q(priv))
++		efid = 0;
++
+ 	return regmap_update_bits(priv->map, RTL8365MB_PORT_EFID_REG(port),
+ 				  RTL8365MB_PORT_EFID_MASK(port),
+ 				  efid << RTL8365MB_PORT_EFID_OFFSET(port));
+@@ -3533,15 +4139,382 @@ static int rtl8365mb_cpu_config(struct realtek_priv *priv)
+ 	return 0;
+ }
+ 
++/* The tag_8021q framework hands out the VIDs (3072 + port for a standalone
++ * port, 3088 + n for bridge n): PVID and untagged on the user port, tagged
++ * on the CPU port. Same hardware path as a bridge VLAN, without the
++ * 8021q-mode checks of rtl8365mb_port_vlan_add().
++ */
++static int rtl8365mb_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
++					u16 vid, u16 flags)
++{
++	struct switchdev_obj_port_vlan vlan = {
++		.vid = vid,
++		.flags = flags,
++	};
++	struct realtek_priv *priv = ds->priv;
++	int ret;
++
++	mutex_lock(&priv->vlan_lock);
++	if (flags & BRIDGE_VLAN_INFO_PVID) {
++		struct rtl8365mb *mb = priv->chip_data;
++		struct dsa_port *dp = dsa_to_port(ds, port);
++
++		/* Remembered for rtl8365mb_commit_pvid(); written now unless
++		 * the port sits in a VLAN-aware bridge, whose PVID it keeps.
++		 */
++		mb->tag_8021q_pvid[port] = vid;
++		if (dp->bridge && dsa_port_is_vlan_filtering(dp))
++			ret = 0;
++		else
++			ret = rtl8365mb_vlan_pvid_port_set(ds, port, vid, NULL);
++	} else {
++		ret = rtl8365mb_vlan_pvid_port_clear(ds, port, vid);
++	}
++	if (!ret)
++		ret = rtl8365mb_vlan_4k_port_add(ds, port, &vlan, NULL);
++	mutex_unlock(&priv->vlan_lock);
++
++	if (ret)
++		dev_err(priv->dev,
++			"Failed to add tag_8021q VLAN %d to port %d (%d)\n",
++			vid, port, ret);
++
++	return ret;
++}
++
++static int rtl8365mb_tag_8021q_vlan_del(struct dsa_switch *ds, int port,
++					u16 vid)
++{
++	struct switchdev_obj_port_vlan vlan = {
++		.vid = vid,
++	};
++	struct realtek_priv *priv = ds->priv;
++	int ret;
++
++	mutex_lock(&priv->vlan_lock);
++	ret = rtl8365mb_vlan_pvid_port_clear(ds, port, vid);
++	if (!ret)
++		ret = rtl8365mb_vlan_4k_port_del(ds, port, &vlan);
++	mutex_unlock(&priv->vlan_lock);
++
++	if (ret)
++		dev_err(priv->dev,
++			"Failed to delete tag_8021q VLAN %d from port %d (%d)\n",
++			vid, port, ret);
++
++	return ret;
++}
++
++/* In 8021q mode the user ports advertise NETIF_F_HW_VLAN_CTAG_FILTER, which
++ * is what makes the core ask for the VLAN of an 802.1Q upper (wan.35)
++ * through port_vlan_add. The core sets the feature on its own only for a
++ * switch that needs standalone VLAN filtering, and clears it when a port
++ * leaves a VLAN-aware bridge.
++ */
++static void rtl8365mb_user_vlan_filter_feature(struct dsa_switch *ds, bool on)
++{
++	struct dsa_port *dp;
++
++	dsa_switch_for_each_user_port(dp, ds) {
++		if (!dp->user)
++			continue;
++		if (on)
++			dp->user->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
++		else
++			dp->user->features &= ~NETIF_F_HW_VLAN_CTAG_FILTER;
++	}
++}
++
++static int rtl8365mb_port_enable(struct dsa_switch *ds, int port,
++				 struct phy_device *phy)
++{
++	struct dsa_port *dp = dsa_to_port(ds, port);
++	struct realtek_priv *priv = ds->priv;
++
++	if (rtl8365mb_is_8021q(priv) && dsa_port_is_user(dp) && dp->user)
++		dp->user->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
++
++	return 0;
++}
++
++/* The VLAN engine for the two modes. A VLAN-unaware port normally runs
++ * transparent to every other port with the egress tag state left as
++ * received (rtl8365mb_port_vlan_filtering): in 8021q mode that would put
++ * an untagged frame on the CPU port. So there the VLAN 4K membership
++ * decides where a frame may go and the entry's untag mask decides whether
++ * the tag stays on - the CPU port is never in an untag mask, the user
++ * ports are in their own. Ingress stays accept-all: an untagged frame
++ * takes the port's PVID, a tagged one keeps its VID and membership sorts
++ * it out on the way out.
++ */
++static int rtl8365mb_set_8021q_vlan_mode(struct dsa_switch *ds, bool on)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct dsa_port *dp, *egr;
++	int ret;
++
++	dsa_switch_for_each_available_port(dp, ds) {
++		if (!on) {
++			ret = rtl8365mb_port_vlan_filtering(ds, dp->index,
++							    dsa_port_is_vlan_filtering(dp),
++							    NULL);
++			if (ret)
++				return ret;
++			continue;
++		}
++
++		dsa_switch_for_each_available_port(egr, ds) {
++			ret = rtl8365mb_port_set_transparent(priv, dp->index,
++							     egr->index, false);
++			if (ret)
++				return ret;
++		}
++
++		ret = rtl8365mb_port_set_vlan_egress_mode(priv, dp->index,
++							  RTL8365MB_VLAN_EGRESS_MODE_ORIGINAL);
++		if (ret)
++			return ret;
++
++		/* A tagged frame in a VLAN the port is not a member of is
++		 * dropped at the port: without this any port could inject
++		 * into an upper's or a VLAN-aware bridge's VLAN. An untagged
++		 * frame takes the PVID, of which the port is a member.
++		 */
++		ret = rtl8365mb_port_set_ingress_filtering(priv, dp->index,
++							   true);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* A bridge that is not VLAN-aware hands its FDB and MDB entries over with
++ * VID 0; the switch learns with IVL in the tag_8021q VID the bridge's
++ * frames are classified into, and that is where the static entries have
++ * to go for the lookups to meet them. The DSA core zeroes db.bridge.num
++ * for a switch without FDB isolation, so the number of the bridge is
++ * taken from a port that is in it.
++ */
++static u16 rtl8365mb_db_vid(struct realtek_priv *priv, struct dsa_db db,
++			    u16 vid)
++{
++	struct dsa_port *dp;
++
++	if (vid || !rtl8365mb_is_8021q(priv))
++		return vid;
++
++	switch (db.type) {
++	case DSA_DB_BRIDGE:
++		dsa_switch_for_each_user_port(dp, &priv->ds)
++			if (dsa_port_offloads_bridge_dev(dp, db.bridge.dev))
++				return dsa_tag_8021q_bridge_vid(dp->bridge->num);
++		return vid;
++	case DSA_DB_PORT:
++		return dsa_tag_8021q_standalone_vid(db.dp);
++	default:
++		return vid;
++	}
++}
++
++/* rtl83xx takes the EFID of an entry from the number of the bridge. Under
++ * the 802.1Q tagger every port is in EFID 0 (rtl8365mb_port_set_efid()), and
++ * so are the entries.
++ */
++static struct dsa_db rtl8365mb_db_efid(struct realtek_priv *priv,
++				       struct dsa_db db)
++{
++	if (rtl8365mb_is_8021q(priv) && db.type == DSA_DB_BRIDGE)
++		db.bridge.num = 0;
++
++	return db;
++}
++
++static int rtl8365mb_port_fdb_add(struct dsa_switch *ds, int port,
++				  const unsigned char *addr, u16 vid,
++				  struct dsa_db db)
++{
++	return rtl83xx_port_fdb_add(ds, port, addr,
++				    rtl8365mb_db_vid(ds->priv, db, vid),
++				    rtl8365mb_db_efid(ds->priv, db));
++}
++
++static int rtl8365mb_port_fdb_del(struct dsa_switch *ds, int port,
++				  const unsigned char *addr, u16 vid,
++				  struct dsa_db db)
++{
++	return rtl83xx_port_fdb_del(ds, port, addr,
++				    rtl8365mb_db_vid(ds->priv, db, vid),
++				    rtl8365mb_db_efid(ds->priv, db));
++}
++
++/* Under the 802.1Q tagger nothing in a frame from the host steers it to a
++ * port: the switch looks its DA up like that of any other frame. A host MDB
++ * entry, which only has the CPU port as member, then catches the host's own
++ * multicast to that group - ff02::1, ff02::2, the solicited-node groups of
++ * its addresses - and the frame dies on its source port. So an entry of the
++ * host also gets the user ports of its database as members: the standalone
++ * port, or the ports of the bridge. Traffic coming in on those ports still
++ * reaches the CPU, and the host's frames leave where they are meant to.
++ */
++static int rtl8365mb_port_mdb_host_ports(struct dsa_switch *ds, int port,
++					 const struct switchdev_obj_port_mdb *m,
++					 struct dsa_db db, bool add)
++{
++	struct dsa_port *dp;
++	int ret;
++
++	if (!rtl8365mb_is_8021q(ds->priv) || !dsa_is_cpu_port(ds, port))
++		return 0;
++
++	dsa_switch_for_each_user_port(dp, ds) {
++		if (db.type == DSA_DB_PORT && dp != db.dp)
++			continue;
++		if (db.type == DSA_DB_BRIDGE &&
++		    !dsa_port_offloads_bridge_dev(dp, db.bridge.dev))
++			continue;
++		if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
++			continue;
++
++		if (add)
++			ret = rtl83xx_port_mdb_add(ds, dp->index, m,
++						   rtl8365mb_db_efid(ds->priv,
++								     db));
++		else
++			ret = rtl83xx_port_mdb_del(ds, dp->index, m,
++						   rtl8365mb_db_efid(ds->priv,
++								     db));
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int rtl8365mb_port_mdb_add(struct dsa_switch *ds, int port,
++				  const struct switchdev_obj_port_mdb *mdb,
++				  struct dsa_db db)
++{
++	struct switchdev_obj_port_mdb m = *mdb;
++	int ret;
++
++	m.vid = rtl8365mb_db_vid(ds->priv, db, mdb->vid);
++
++	ret = rtl83xx_port_mdb_add(ds, port, &m,
++				   rtl8365mb_db_efid(ds->priv, db));
++	if (ret)
++		return ret;
++
++	return rtl8365mb_port_mdb_host_ports(ds, port, &m, db, true);
++}
++
++static int rtl8365mb_port_mdb_del(struct dsa_switch *ds, int port,
++				  const struct switchdev_obj_port_mdb *mdb,
++				  struct dsa_db db)
++{
++	struct switchdev_obj_port_mdb m = *mdb;
++	int ret;
++
++	m.vid = rtl8365mb_db_vid(ds->priv, db, mdb->vid);
++
++	ret = rtl8365mb_port_mdb_host_ports(ds, port, &m, db, false);
++	if (ret)
++		return ret;
++
++	return rtl83xx_port_mdb_del(ds, port, &m,
++				    rtl8365mb_db_efid(ds->priv, db));
++}
++
++static int rtl8365mb_port_bridge_join(struct dsa_switch *ds, int port,
++				      struct dsa_bridge bridge,
++				      bool *tx_fwd_offload,
++				      struct netlink_ext_ack *extack)
++{
++	bool tag_8021q = rtl8365mb_is_8021q(ds->priv);
++	u16 protocol;
++	int ret;
++
++	if (tag_8021q &&
++	    (br_vlan_get_proto(bridge.dev, &protocol) || protocol != ETH_P_8021Q)) {
++		NL_SET_ERR_MSG_MOD(extack, "Realtek VLAN tagger requires an 802.1Q bridge");
++		return -EOPNOTSUPP;
++	}
++
++	ret = rtl83xx_port_bridge_join(ds, port, bridge, tx_fwd_offload, extack);
++	if (ret || !tag_8021q)
++		return ret;
++
++	ret = dsa_tag_8021q_bridge_join(ds, port, bridge, tx_fwd_offload, extack);
++	if (ret)
++		rtl83xx_port_bridge_leave(ds, port, bridge);
++
++	return ret;
++}
++
++static void rtl8365mb_port_bridge_leave(struct dsa_switch *ds, int port,
++					struct dsa_bridge bridge)
++{
++	struct dsa_port *dp = dsa_to_port(ds, port);
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8365mb *mb = priv->chip_data;
++
++	if (rtl8365mb_is_8021q(priv)) {
++		/* A VLAN-aware bridge's PVID leaves with the bridge; the
++		 * tag_8021q one comes back through
++		 * rtl8365mb_tag_8021q_vlan_add().
++		 */
++		mb->bridge_pvid[port] = 0;
++		dsa_tag_8021q_bridge_leave(ds, port, bridge);
++	}
++
++	rtl83xx_port_bridge_leave(ds, port, bridge);
++
++	if (rtl8365mb_is_8021q(ds->priv) && dsa_port_is_user(dp) && dp->user)
++		dp->user->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
++}
++
++/* The EFID of a bridge port follows the tagger, see
++ * rtl8365mb_port_set_efid(): bring the ports that are already in a bridge
++ * over when the tagger changes.
++ */
++static void rtl8365mb_sync_efid(struct dsa_switch *ds)
++{
++	struct dsa_port *dp;
++
++	dsa_switch_for_each_user_port(dp, ds)
++		rtl8365mb_port_set_efid(ds->priv, dp->index,
++					dp->bridge ? dp->bridge->num : 0);
++}
++
+ static int rtl8365mb_change_tag_protocol(struct dsa_switch *ds,
+ 					 enum dsa_tag_protocol proto)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	enum dsa_tag_protocol old;
+ 	struct rtl8365mb_cpu *cpu;
+ 	struct rtl8365mb *mb;
++	struct dsa_port *dp;
++	int ret;
+ 
+ 	mb = priv->chip_data;
+ 	cpu = &mb->cpu;
++	old = mb->tag_proto;
++
++	if (proto == old)
++		return 0;
++
++	if (proto != DSA_TAG_PROTO_RTL8_4 && proto != DSA_TAG_PROTO_RTL8_4T &&
++	    proto != DSA_TAG_PROTO_RTL8365MB_8021Q)
++		return -EPROTONOSUPPORT;
++
++	/* The 802.1Q state cannot be restored for a live bridge. */
++	dsa_switch_for_each_user_port(dp, ds)
++		if (dsa_port_bridge_dev_get(dp))
++			return -EBUSY;
++
++	/* What the 8021q mode kept track of is the other mode's from here on */
++	memset(mb->bridge_vlans, 0, sizeof(mb->bridge_vlans));
++	memset(mb->upper_vlans, 0, sizeof(mb->upper_vlans));
+ 
+ 	switch (proto) {
+ 	case DSA_TAG_PROTO_RTL8_4:
+@@ -3552,6 +4525,28 @@ static int rtl8365mb_change_tag_protocol(struct dsa_switch *ds,
+ 		cpu->format = RTL8365MB_CPU_FORMAT_8BYTES;
+ 		cpu->position = RTL8365MB_CPU_POS_BEFORE_CRC;
+ 		break;
++	case DSA_TAG_PROTO_RTL8365MB_8021Q:
++		/* CPU tag off on the CPU ports, the VLAN engine in the mode
++		 * the tagger needs, then the tag_8021q VIDs go in through
++		 * rtl8365mb_tag_8021q_vlan_add().
++		 */
++		cpu->enable = false;
++		ret = rtl8365mb_cpu_config(priv);
++		if (ret)
++			goto restore_cpu;
++
++		ret = rtl8365mb_set_8021q_vlan_mode(ds, true);
++		if (ret)
++			goto restore_vlan;
++
++		mb->tag_proto = proto;
++		ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
++		if (ret)
++			goto restore_vlan;
++		ds->vlan_upper_filtering_always = true;
++		rtl8365mb_user_vlan_filter_feature(ds, true);
++		rtl8365mb_sync_efid(ds);
++		return 0;
+ 	/* The switch also supports a 4-byte format, similar to rtl4a but with
+ 	 * the same 0x04 8-bit version and probably 8-bit port source/dest.
+ 	 * There is no public doc about it. Not supported yet and it will probably
+@@ -3561,7 +4556,30 @@ static int rtl8365mb_change_tag_protocol(struct dsa_switch *ds,
+ 		return -EPROTONOSUPPORT;
+ 	}
+ 
++	if (old == DSA_TAG_PROTO_RTL8365MB_8021Q) {
++		dsa_tag_8021q_unregister(ds);
++		ds->vlan_upper_filtering_always = false;
++		rtl8365mb_user_vlan_filter_feature(ds, false);
++		mb->tag_proto = proto;
++		ret = rtl8365mb_set_8021q_vlan_mode(ds, false);
++		if (ret)
++			return ret;
++	}
++
++	cpu->enable = cpu->mask > 0;
++	mb->tag_proto = proto;
++	if (old == DSA_TAG_PROTO_RTL8365MB_8021Q)
++		rtl8365mb_sync_efid(ds);
++
+ 	return rtl8365mb_cpu_config(priv);
++
++restore_vlan:
++	mb->tag_proto = old;
++	rtl8365mb_set_8021q_vlan_mode(ds, false);
++restore_cpu:
++	cpu->enable = cpu->mask > 0;
++	rtl8365mb_cpu_config(priv);
++	return ret;
+ }
+ 
+ static int rtl8365mb_d_lut_init(struct realtek_priv *priv)
+@@ -3647,6 +4665,7 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
+ 	 * (in-band mode with autonegotiation disabled).
+ 	 */
+ 	mb->pcs.poll = true;
++	mb->sds_defer_needed = rtl8365mb_sds_defer_needed(mb);
+ 
+ 	ret = rtl8365mb_reset_chip(priv);
+ 	if (ret) {
+@@ -3799,16 +4818,19 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
+ 	if (ret)
+ 		goto out_teardown_irq;
+ 
++	/* The header, until change_tag_protocol() says otherwise. */
++	mb->tag_proto = cpu->position == RTL8365MB_CPU_POS_BEFORE_CRC ?
++			DSA_TAG_PROTO_RTL8_4T : DSA_TAG_PROTO_RTL8_4;
++
+ 	ret = rtl8365mb_port_change_mtu(ds, cpu->trap_port, ETH_DATA_LEN);
+ 	if (ret)
+ 		goto out_teardown_irq;
+ 
+ 	ds->assisted_learning_on_cpu_port = true;
+-	if (rtl8365mb_get_family(priv) != RTL8365MB_FAMILY_D) {
++	if (rtl8365mb_get_family(priv) != RTL8365MB_FAMILY_D)
+ 		ds->fdb_isolation = true;
+-		/* The EFID is 3 bits, but EFID 0 is reserved for standalone */
+-		ds->max_num_bridges = FIELD_MAX(RTL8365MB_EFID_MASK);
+-	}
++	/* Tagger bridge VIDs need nonzero numbers even without EFID. */
++	ds->max_num_bridges = FIELD_MAX(RTL8365MB_EFID_MASK);
+ 
+ 	ds->configure_vlan_while_not_filtering = true;
+ 
+@@ -3850,6 +4872,11 @@ static void rtl8365mb_teardown(struct dsa_switch *ds)
+ 
+ 		WRITE_ONCE(mb->sds_relatch_armed, false);
+ 		cancel_delayed_work_sync(&mb->sds_relatch);
++	} else {
++		guard(mutex)(&mb->sds_cfg_lock);
++
++		mb->sds_deferred = false;
++		mb->sds_link_deferred = false;
+ 	}
+ 
+ 	rtl8365mb_stats_teardown(priv);
+@@ -3989,20 +5016,24 @@ static const struct dsa_switch_ops rtl8365mb_switch_ops = {
+ 	.setup = rtl8365mb_setup,
+ 	.teardown = rtl8365mb_teardown,
+ 	.phylink_get_caps = rtl8365mb_phylink_get_caps,
+-	.port_bridge_join = rtl83xx_port_bridge_join,
+-	.port_bridge_leave = rtl83xx_port_bridge_leave,
++	.port_enable = rtl8365mb_port_enable,
++	.port_bridge_join = rtl8365mb_port_bridge_join,
++	.port_bridge_leave = rtl8365mb_port_bridge_leave,
+ 	.port_pre_bridge_flags = rtl8365mb_port_pre_bridge_flags,
+ 	.port_bridge_flags = rtl83xx_port_bridge_flags,
+ 	.port_stp_state_set = rtl8365mb_port_stp_state_set,
+ 	.port_fast_age = rtl83xx_port_fast_age,
+-	.port_fdb_add = rtl83xx_port_fdb_add,
+-	.port_fdb_del = rtl83xx_port_fdb_del,
++	.port_fdb_add = rtl8365mb_port_fdb_add,
++	.port_fdb_del = rtl8365mb_port_fdb_del,
+ 	.port_fdb_dump = rtl83xx_port_fdb_dump,
+-	.port_mdb_add = rtl83xx_port_mdb_add,
+-	.port_mdb_del = rtl83xx_port_mdb_del,
++	.port_mdb_add = rtl8365mb_port_mdb_add,
++	.port_mdb_del = rtl8365mb_port_mdb_del,
+ 	.port_vlan_add = rtl8365mb_port_vlan_add,
+ 	.port_vlan_del = rtl8365mb_port_vlan_del,
+ 	.port_vlan_filtering = rtl8365mb_port_vlan_filtering,
++	.port_prechangeupper = rtl8365mb_port_prechangeupper,
++	.tag_8021q_vlan_add = rtl8365mb_tag_8021q_vlan_add,
++	.tag_8021q_vlan_del = rtl8365mb_tag_8021q_vlan_del,
+ 	.conduit_state_change = rtl8365mb_conduit_state_change,
+ 	.get_strings = rtl8365mb_get_strings,
+ 	.get_ethtool_stats = rtl8365mb_get_ethtool_stats,
+diff --git a/drivers/net/ethernet/stmicro/stmmac/common.h b/drivers/net/ethernet/stmicro/stmmac/common.h
+index 8392947..c5fa960 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/common.h
++++ b/drivers/net/ethernet/stmicro/stmmac/common.h
+@@ -347,6 +347,7 @@ enum rx_frame_status {
+ 	llc_snap = 0x4,
+ 	dma_own = 0x8,
+ 	rx_not_ls = 0x10,
++	len_mismatch = 0x20,
+ };
+ 
+ /* Tx status */
+diff --git a/drivers/net/ethernet/stmicro/stmmac/enh_desc.c b/drivers/net/ethernet/stmicro/stmmac/enh_desc.c
+index 937b7a0..dc7ec31 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/enh_desc.c
++++ b/drivers/net/ethernet/stmicro/stmmac/enh_desc.c
+@@ -237,10 +237,9 @@ static int enh_desc_get_rx_status(struct stmmac_extra_stats *x,
+ 		x->da_rx_filter_fail++;
+ 		ret = discard_frame;
+ 	}
+-	if (unlikely(rdes0 & RDES0_LENGTH_ERROR)) {
+-		x->rx_length++;
+-		ret = discard_frame;
+-	}
++	/* Left to stmmac_rx_len_mismatch(): a DSA tag can cause it */
++	if (unlikely(rdes0 & RDES0_LENGTH_ERROR))
++		ret |= len_mismatch;
+ #ifdef STMMAC_VLAN_TAG_USED
+ 	if (rdes0 & RDES0_VLAN_TAG)
+ 		x->rx_vlan++;
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac.h b/drivers/net/ethernet/stmicro/stmmac/stmmac.h
+index 865531d..637719d 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac.h
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac.h
+@@ -25,6 +25,8 @@
+ #include <net/xdp.h>
+ #include <uapi/linux/bpf.h>
+ 
++struct qca_dwmac_dp_owner;
++
+ struct stmmac_resources {
+ 	void __iomem *addr;
+ 	u8 mac[ETH_ALEN];
+@@ -275,6 +277,15 @@ struct stmmac_priv {
+ 	struct phylink_config phylink_config;
+ 	struct phylink *phylink;
+ 
++	/* qca-dwmac-nss: NSS firmware data-plane override */
++	const struct qca_dwmac_dp_owner *dp_owner;
++	void *dp_ctx;
++	bool dp_irq_off;	/* dev->irq masked for the claim */
++	bool dp_rx_freed;	/* host RX buffers released for the claim */
++	struct mutex dp_link_lock;	/* claim/release vs the owner link callbacks */
++	spinlock_t dp_stats_lock;	/* dp_owner/dp_ctx vs stats readers */
++	struct rtnl_link_stats64 dp_stats;	/* owner traffic of finished claims */
++
+ 	struct stmmac_extra_stats xstats ____cacheline_aligned_in_smp;
+ 	struct stmmac_safety_stats sstats;
+ 	struct plat_stmmacenet_data *plat;
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+index b9d4c2a..640bd65 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+@@ -40,9 +40,11 @@
+ #include <linux/phylink.h>
+ #include <linux/udp.h>
+ #include <linux/bpf_trace.h>
++#include <net/dsa.h>
+ #include <net/page_pool/helpers.h>
+ #include <net/pkt_cls.h>
+ #include <net/xdp_sock_drv.h>
++#include <linux/soc/qcom/qca_dwmac.h>
+ #include "stmmac_ptp.h"
+ #include "stmmac_fpe.h"
+ #include "stmmac.h"
+@@ -866,6 +868,17 @@ static void stmmac_mac_link_down(struct phylink_config *config,
+ {
+ 	struct stmmac_priv *priv = netdev_priv(to_net_dev(config->dev));
+ 
++	/*
++	 * phylink runs this from its resolve worker, not under rtnl: take
++	 * dp_link_lock so claim and release cannot change the owner under us.
++	 * The owner may send the firmware a synchronous message from here
++	 * and so hold the lock until it answers or times out.
++	 */
++	mutex_lock(&priv->dp_link_lock);
++	if (priv->dp_owner && priv->dp_owner->link_down)
++		priv->dp_owner->link_down(priv->dp_ctx);
++	mutex_unlock(&priv->dp_link_lock);
++
+ 	stmmac_mac_set(priv, priv->ioaddr, false);
+ 	if (priv->dma_cap.eee)
+ 		stmmac_set_eee_pls(priv, priv->hw, false);
+@@ -975,6 +988,17 @@ static void stmmac_mac_link_up(struct phylink_config *config,
+ 
+ 	if (priv->plat->flags & STMMAC_FLAG_HWTSTAMP_CORRECT_LATENCY)
+ 		stmmac_hwtstamp_correct_latency(priv, priv);
++
++	/*
++	 * phylink runs this from its resolve worker, not under rtnl: take
++	 * dp_link_lock so claim and release cannot change the owner under us.
++	 * The owner may send the firmware a synchronous message from here
++	 * and so hold the lock until it answers or times out.
++	 */
++	mutex_lock(&priv->dp_link_lock);
++	if (priv->dp_owner && priv->dp_owner->link_up)
++		priv->dp_owner->link_up(priv->dp_ctx);
++	mutex_unlock(&priv->dp_link_lock);
+ }
+ 
+ static void stmmac_mac_disable_tx_lpi(struct phylink_config *config)
+@@ -2366,6 +2390,490 @@ static void stmmac_stop_all_dma(struct stmmac_priv *priv)
+ 		stmmac_stop_tx_dma(priv, chan);
+ }
+ 
++/* every rtnl_link_stats64 field is a u64 counter: add them all */
++static void stmmac_dp_stats_add(struct rtnl_link_stats64 *to,
++				const struct rtnl_link_stats64 *from)
++{
++	const u64 *f = (const u64 *)from;
++	u64 *t = (u64 *)to;
++	size_t i;
++
++	BUILD_BUG_ON(sizeof(*from) % sizeof(u64));
++	for (i = 0; i < sizeof(*from) / sizeof(u64); i++)
++		t[i] += f[i];
++}
++
++static bool qca_dwmac_dp_dma_wait(struct stmmac_priv *priv, bool started);
++
++/**
++ * qca_dwmac_dp_claim - hand the data plane of a dwmac netdev to an owner
++ * @dev: stmmac netdev, must be running
++ * @owner: callbacks taking over TX and receiving link transitions
++ * @ctx: cookie passed back through every callback
++ *
++ * Parks the host data path (TX drained, NAPI off, DMA channels stopped)
++ * and redirects ndo_start_xmit to @owner->xmit. The MAC stays enabled and
++ * phylink keeps managing the link; transitions are relayed through
++ * @owner->link_up/link_down. Caller holds rtnl. See qca_dwmac.h for the
++ * release contract.
++ */
++int qca_dwmac_dp_claim(struct net_device *dev,
++		       const struct qca_dwmac_dp_owner *owner, void *ctx)
++{
++	struct stmmac_priv *priv;
++
++	ASSERT_RTNL();
++
++	if (!dev || !owner || !owner->xmit ||
++	    dev->netdev_ops != &stmmac_netdev_ops)
++		return -EINVAL;
++
++	priv = netdev_priv(dev);
++
++	if (priv->dp_owner)
++		return -EBUSY;
++
++	if (!netif_running(dev))
++		return -ENETDOWN;
++
++	/*
++	 * Host RX state the firmware rings cannot carry: XDP and AF_XDP would
++	 * be torn down under the claim, and a host ring released by
++	 * qca_dwmac_dp_free_host_rx() needs the bounce before a new claim.
++	 */
++	if (stmmac_xdp_is_enabled(priv) ||
++	    !bitmap_empty(priv->af_xdp_zc_qps, MTL_MAX_TX_QUEUES))
++		return -EBUSY;
++	if (priv->dp_rx_freed)
++		return -EAGAIN;
++
++	/*
++	 * Quiesce the host data path in dependency order: no new TX (and no
++	 * CPU left inside ndo_start_xmit once netif_tx_disable returns), no
++	 * NAPI polls, then the DMA channels themselves. RX buffers stay
++	 * allocated until the owner has the firmware running on its own rings
++	 * and hands them back with qca_dwmac_dp_free_host_rx().
++	 */
++	netif_tx_disable(dev);
++	stmmac_disable_all_queues(priv);
++	stmmac_stop_all_dma(priv);
++
++	/*
++	 * Frames the host queued just before the stop never complete now: the
++	 * DMA is stopped and NAPI will not clean them. Their bytes would stay
++	 * in flight in BQL, and a queue whose limit is still small (the first
++	 * frames after the link came up) keeps __QUEUE_STATE_STACK_XOFF set,
++	 * which netif_tx_wake_all_queues() below does not clear. The stack
++	 * then never calls the owner's xmit, and five seconds later the TX
++	 * watchdog resets the adapter - on a DSA conduit that closes every
++	 * user port. Drop them the way stmmac_tx_err() does, which also keeps
++	 * the host ring empty for the bounce that follows a release.
++	 */
++	for (u32 queue = 0; queue < priv->plat->tx_queues_to_use; queue++) {
++		dma_free_tx_skbufs(priv, &priv->dma_conf, queue);
++		stmmac_clear_tx_descriptors(priv, &priv->dma_conf, queue);
++		stmmac_reset_tx_queue(priv, queue);
++	}
++
++	/*
++	 * The firmware enables the DMA interrupts for itself and the line is
++	 * shared with the host's GIC: left unmasked, the host takes one
++	 * interrupt per DMA event it has nothing to do for (tens of thousands
++	 * a second under load). Nothing the host keeps needs it meanwhile -
++	 * the host DMA is stopped and the uniphy PCS polls the in-band link
++	 * state - so mask it until release.
++	 */
++	if (!priv->dp_irq_off) {
++		disable_irq(dev->irq);
++		priv->dp_irq_off = true;
++	}
++
++	/*
++	 * The xmit hook reads dp_owner locklessly (acquire, paired with this
++	 * release); the link callbacks take dp_link_lock.
++	 */
++	mutex_lock(&priv->dp_link_lock);
++	spin_lock_bh(&priv->dp_stats_lock);
++	priv->dp_ctx = ctx;
++	smp_store_release(&priv->dp_owner, owner);
++	spin_unlock_bh(&priv->dp_stats_lock);
++	mutex_unlock(&priv->dp_link_lock);
++
++	netif_tx_wake_all_queues(dev);
++
++	netdev_info(dev, "qca-dwmac: data plane claimed\n");
++	return 0;
++}
++EXPORT_SYMBOL(qca_dwmac_dp_claim);
++
++/**
++ * qca_dwmac_dp_release - take the data plane back from the claim owner
++ * @dev: previously claimed stmmac netdev
++ *
++ * Stops TX (nothing may run the owner's xmit after return) and drops the
++ * redirect. Deliberately does NOT restart the host DMA: its ring state is
++ * stale after the firmware owned the controller, so TX queues are left
++ * disabled and the caller must bounce the interface (dev_close/dev_open,
++ * still under rtnl) to reinit the host data path from scratch. Stops the
++ * DMA and waits for it (so it may sleep) whatever the owner did before,
++ * and keeps the interrupt line masked if the host RX buffers were
++ * released (qca_dwmac_dp_free_host_rx()).
++ */
++int qca_dwmac_dp_release(struct net_device *dev)
++{
++	struct stmmac_priv *priv;
++
++	ASSERT_RTNL();
++	might_sleep();
++
++	if (!dev || dev->netdev_ops != &stmmac_netdev_ops)
++		return -EINVAL;
++
++	priv = netdev_priv(dev);
++
++	if (!priv->dp_owner)
++		return -ENOENT;
++
++	netif_tx_disable(dev);
++	/*
++	 * No link callback runs the owner's code once this returns. A
++	 * callback blocked on a firmware message holds dp_link_lock, so with
++	 * the firmware dead this waits under rtnl until that message times
++	 * out; the owner bounds that wait, release cannot shorten it.
++	 */
++	mutex_lock(&priv->dp_link_lock);
++	spin_lock_bh(&priv->dp_stats_lock);
++	/* fold the claim's traffic for good, so the counters never go back */
++	if (priv->dp_owner->get_stats64) {
++		struct rtnl_link_stats64 d = {};
++
++		priv->dp_owner->get_stats64(priv->dp_ctx, &d, true);
++		stmmac_dp_stats_add(&priv->dp_stats, &d);
++	}
++	WRITE_ONCE(priv->dp_owner, NULL);
++	priv->dp_ctx = NULL;
++	spin_unlock_bh(&priv->dp_stats_lock);
++	mutex_unlock(&priv->dp_link_lock);
++
++	/*
++	 * Whatever the owner managed before - a firmware that died, a close
++	 * that never came - the DMA must not run from here on: the host rings
++	 * are stale, and with their buffers released they hold none.
++	 */
++	stmmac_stop_all_dma(priv);
++	if (!qca_dwmac_dp_dma_wait(priv, false))
++		netdev_warn(dev, "qca-dwmac: DMA did not stop on release\n");
++
++	/*
++	 * Unmask the line while NAPI is still disabled: an event left pending
++	 * by the firmware runs the handler once, and napi_schedule() on a
++	 * disabled NAPI is a no-op. With the RX buffers released keep it
++	 * masked: nothing on this GMAC is for the host until the bounce, and
++	 * stmmac_free_irq() balances it then.
++	 */
++	if (priv->dp_irq_off && !priv->dp_rx_freed) {
++		priv->dp_irq_off = false;
++		enable_irq(dev->irq);
++	}
++
++	/*
++	 * Claim parked NAPI with stmmac_disable_all_queues(); give it back
++	 * enabled, because whatever follows release - stmmac_release() on an
++	 * interface going down, or the caller's restorative dev_close() -
++	 * will disable it again, and a second napi_disable() without an
++	 * enable in between blocks forever (measured: reboot hangs right
++	 * after "Link is Down"). The DMA channels stay stopped, so the
++	 * re-enabled NAPI sits idle until then.
++	 */
++	stmmac_enable_all_queues(priv);
++
++	netdev_info(dev, "qca-dwmac: data plane released, bounce the interface to restore host DMA\n");
++	return 0;
++}
++EXPORT_SYMBOL(qca_dwmac_dp_release);
++
++/*
++ * Diagnostics for a firmware-owned data plane. IPQ5018 carries a dwmac1000
++ * DMA block: status at 0x1014, receive poll demand at 0x1008. RU/TU in the
++ * status register are sticky (write-1-to-clear); a DMA that parked in
++ * "suspended - descriptor unavailable" resumes only on a poll demand.
++ */
++#define QCA_DWMAC_DMA_RCV_POLL_DEMAND	0x00001008
++#define QCA_DWMAC_DMA_STATUS		0x00001014
++#define QCA_DWMAC_DMA_STATUS_TU		0x00000004
++#define QCA_DWMAC_DMA_STATUS_RU		0x00000080
++
++u32 qca_dwmac_dp_dma_status(struct net_device *dev)
++{
++	struct stmmac_priv *priv;
++
++	if (!dev || dev->netdev_ops != &stmmac_netdev_ops)
++		return 0;
++	priv = netdev_priv(dev);
++	return readl(priv->ioaddr + QCA_DWMAC_DMA_STATUS);
++}
++EXPORT_SYMBOL(qca_dwmac_dp_dma_status);
++
++u32 qca_dwmac_dp_rx_kick(struct net_device *dev)
++{
++	struct stmmac_priv *priv;
++
++	if (!dev || dev->netdev_ops != &stmmac_netdev_ops)
++		return 0;
++	priv = netdev_priv(dev);
++	writel(QCA_DWMAC_DMA_STATUS_RU | QCA_DWMAC_DMA_STATUS_TU,
++	       priv->ioaddr + QCA_DWMAC_DMA_STATUS);
++	writel(1, priv->ioaddr + QCA_DWMAC_DMA_RCV_POLL_DEMAND);
++	return readl(priv->ioaddr + QCA_DWMAC_DMA_STATUS);
++}
++EXPORT_SYMBOL(qca_dwmac_dp_rx_kick);
++
++/*
++ * Descriptor rings of the firmware-owned data plane. The NSS firmware
++ * points the DMA at its own rings (dwmac1000: receive list address 0x100c,
++ * transmit list address 0x1010) the first time it opens the GMAC after
++ * boot. A later firmware open neither reprograms them nor rewinds its own
++ * ring indices: it expects the DMA to carry on where it stopped. A host
++ * close/open in between - netifd bouncing the DSA conduit, an MTU change -
++ * resets the DMA onto the host rings, so the owner puts it back where the
++ * firmware left it:
++ *
++ *  - before handing the GMAC to the host: qca_dwmac_dp_dma_stop(), then
++ *    qca_dwmac_dp_rings_get(); the current descriptors are where the
++ *    firmware resumes;
++ *  - before the firmware reopens, MAC gated off (qca_dwmac_dp_mac_set()):
++ *    qca_dwmac_dp_rings_set() to those descriptors, because a start loads
++ *    the current descriptor from the list address register;
++ *  - once the firmware has started the DMA: qca_dwmac_dp_rings_wrap() to
++ *    the ring bases, because the running DMA reads the list address again
++ *    at the end of the ring (measured on IPQ5018) - the ring keeps its
++ *    full length.
++ */
++#define QCA_DWMAC_DMA_RCV_BASE_ADDR	0x0000100c
++#define QCA_DWMAC_DMA_TX_BASE_ADDR	0x00001010
++#define QCA_DWMAC_DMA_CUR_TX_DESC	0x00001048
++#define QCA_DWMAC_DMA_CUR_RX_DESC	0x0000104c
++#define QCA_DWMAC_DMA_CUR_RX_BUF_ADDR	0x00001054
++#define QCA_DWMAC_DMA_RS(st)		(((st) >> 17) & 7)
++#define QCA_DWMAC_DMA_TS(st)		(((st) >> 20) & 7)
++#define QCA_DWMAC_DMA_POLLS		100
++
++static struct stmmac_priv *qca_dwmac_dp_priv(struct net_device *dev)
++{
++	if (!dev || dev->netdev_ops != &stmmac_netdev_ops)
++		return NULL;
++	return netdev_priv(dev);
++}
++
++/* wait until both DMA processes are stopped, or both have started */
++static bool qca_dwmac_dp_dma_wait(struct stmmac_priv *priv, bool started)
++{
++	int i;
++
++	for (i = 0; i < QCA_DWMAC_DMA_POLLS; i++) {
++		u32 st = readl(priv->ioaddr + QCA_DWMAC_DMA_STATUS);
++		bool rs = QCA_DWMAC_DMA_RS(st), ts = QCA_DWMAC_DMA_TS(st);
++
++		if (started ? (rs && ts) : (!rs && !ts))
++			return true;
++		usleep_range(100, 200);
++	}
++	return false;
++}
++
++int qca_dwmac_dp_rings_get(struct net_device *dev,
++			   struct qca_dwmac_dp_rings *rings)
++{
++	struct stmmac_priv *priv = qca_dwmac_dp_priv(dev);
++
++	if (!priv || !rings)
++		return -EINVAL;
++
++	rings->rx_base = readl(priv->ioaddr + QCA_DWMAC_DMA_RCV_BASE_ADDR);
++	rings->tx_base = readl(priv->ioaddr + QCA_DWMAC_DMA_TX_BASE_ADDR);
++	rings->rx_cur = readl(priv->ioaddr + QCA_DWMAC_DMA_CUR_RX_DESC);
++	rings->tx_cur = readl(priv->ioaddr + QCA_DWMAC_DMA_CUR_TX_DESC);
++	rings->host_rx = lower_32_bits(priv->dma_conf.rx_queue[0].dma_rx_phy);
++	rings->host_tx = lower_32_bits(priv->dma_conf.tx_queue[0].dma_tx_phy);
++	return 0;
++}
++EXPORT_SYMBOL(qca_dwmac_dp_rings_get);
++
++int qca_dwmac_dp_dma_stop(struct net_device *dev)
++{
++	struct stmmac_priv *priv = qca_dwmac_dp_priv(dev);
++
++	ASSERT_RTNL();
++
++	if (!priv)
++		return -EINVAL;
++	if (!priv->dp_owner)
++		return -EPERM;
++
++	stmmac_stop_all_dma(priv);
++	return qca_dwmac_dp_dma_wait(priv, false) ? 0 : -EBUSY;
++}
++EXPORT_SYMBOL(qca_dwmac_dp_dma_stop);
++
++int qca_dwmac_dp_rings_set(struct net_device *dev, u32 rx, u32 tx)
++{
++	struct stmmac_priv *priv = qca_dwmac_dp_priv(dev);
++
++	ASSERT_RTNL();
++
++	if (!priv)
++		return -EINVAL;
++	if (!priv->dp_owner)
++		return -EPERM;
++	/* the list addresses may only be written with both processes stopped */
++	if (!qca_dwmac_dp_dma_wait(priv, false))
++		return -EBUSY;
++
++	writel(rx, priv->ioaddr + QCA_DWMAC_DMA_RCV_BASE_ADDR);
++	writel(tx, priv->ioaddr + QCA_DWMAC_DMA_TX_BASE_ADDR);
++	return 0;
++}
++EXPORT_SYMBOL(qca_dwmac_dp_rings_set);
++
++int qca_dwmac_dp_rings_wrap(struct net_device *dev, u32 rx, u32 tx)
++{
++	struct stmmac_priv *priv = qca_dwmac_dp_priv(dev);
++
++	ASSERT_RTNL();
++
++	if (!priv)
++		return -EINVAL;
++	if (!priv->dp_owner)
++		return -EPERM;
++	/* only after the start has loaded the current descriptors */
++	if (!qca_dwmac_dp_dma_wait(priv, true))
++		return -EBUSY;
++
++	writel(rx, priv->ioaddr + QCA_DWMAC_DMA_RCV_BASE_ADDR);
++	writel(tx, priv->ioaddr + QCA_DWMAC_DMA_TX_BASE_ADDR);
++	return 0;
++}
++EXPORT_SYMBOL(qca_dwmac_dp_rings_wrap);
++
++void qca_dwmac_dp_mac_set(struct net_device *dev, bool enable)
++{
++	struct stmmac_priv *priv = qca_dwmac_dp_priv(dev);
++
++	ASSERT_RTNL();
++
++	if (priv && priv->dp_owner)
++		stmmac_mac_set(priv, priv->ioaddr, enable);
++}
++EXPORT_SYMBOL(qca_dwmac_dp_mac_set);
++
++/*
++ * Host RX buffers of a claimed GMAC. Once the firmware runs the DMA on its
++ * own rings, the host RX ring is dead weight (dma_rx_size pages) until the
++ * bounce that follows qca_dwmac_dp_release() rebuilds it from scratch.
++ * Hand the pages back:
++ *  - only while claimed, with the DMA verifiably off the host ring (receive
++ *    list address and current descriptor outside it, current buffer
++ *    address outside every host buffer), and without XDP or AF_XDP on the
++ *    port;
++ *  - host descriptors zeroed first, so a DMA ever pointed at the host ring
++ *    again finds no descriptor it owns and suspends instead of writing into
++ *    a freed page;
++ *  - from then on RX NAPI polls return without touching the ring
++ *    (dp_rx_freed), release keeps the interrupt line masked, and the next
++ *    open (__stmmac_open, stmmac_xdp_open) clears the flag with new
++ *    buffers. stmmac_release() copes with what is left: NULL pages, an
++ *    unregistered xdp_rxq and a NULL page_pool.
++ * dwmac1000 with a single RX queue only: the list address registers read
++ * here are those of channel 0.
++ */
++static bool qca_dwmac_dp_in_range(u32 addr, dma_addr_t base, size_t len)
++{
++	return addr - lower_32_bits(base) < len;
++}
++
++/* the DMA's current buffer address points inside a page of the host ring */
++static bool qca_dwmac_dp_in_host_buf(struct stmmac_priv *priv,
++				     struct stmmac_rx_queue *rx_q, u32 addr)
++{
++	size_t len = PAGE_SIZE << rx_q->page_pool->p.order;
++	unsigned int i;
++
++	for (i = 0; i < priv->dma_conf.dma_rx_size; i++) {
++		struct stmmac_rx_buffer *buf = &rx_q->buf_pool[i];
++
++		if (buf->page &&
++		    qca_dwmac_dp_in_range(addr, page_pool_get_dma_addr(buf->page), len))
++			return true;
++		if (buf->sec_page &&
++		    qca_dwmac_dp_in_range(addr, page_pool_get_dma_addr(buf->sec_page), len))
++			return true;
++	}
++	return false;
++}
++
++int qca_dwmac_dp_free_host_rx(struct net_device *dev)
++{
++	struct stmmac_priv *priv = qca_dwmac_dp_priv(dev);
++	struct stmmac_rx_queue *rx_q;
++	unsigned int i, pages = 0;
++	u32 rx_base, rx_cur, rx_buf;
++	size_t ring;
++
++	ASSERT_RTNL();
++
++	if (!priv)
++		return -EINVAL;
++	if (!priv->dp_owner)
++		return -EPERM;
++	if (priv->dp_rx_freed)
++		return 0;
++	if (priv->plat->rx_queues_to_use != 1 || stmmac_xdp_is_enabled(priv))
++		return -EOPNOTSUPP;
++	/* the list address registers below are the dwmac1000/100 ones */
++	if (dwmac_is_xmac(priv->plat->core_type))
++		return -EOPNOTSUPP;
++
++	rx_q = &priv->dma_conf.rx_queue[0];
++	if (rx_q->xsk_pool || !rx_q->page_pool || !rx_q->buf_pool)
++		return -EOPNOTSUPP;
++
++	ring = priv->dma_conf.dma_rx_size *
++	       (priv->extend_desc ? sizeof(struct dma_extended_desc) :
++				    sizeof(struct dma_desc));
++	rx_base = readl(priv->ioaddr + QCA_DWMAC_DMA_RCV_BASE_ADDR);
++	rx_cur = readl(priv->ioaddr + QCA_DWMAC_DMA_CUR_RX_DESC);
++	rx_buf = readl(priv->ioaddr + QCA_DWMAC_DMA_CUR_RX_BUF_ADDR);
++	if (qca_dwmac_dp_in_range(rx_base, rx_q->dma_rx_phy, ring) ||
++	    qca_dwmac_dp_in_range(rx_cur, rx_q->dma_rx_phy, ring) ||
++	    qca_dwmac_dp_in_host_buf(priv, rx_q, rx_buf))
++		return -EBUSY;
++
++	/* RX NAPI is parked for the claim; the flag is for the polls after release */
++	WRITE_ONCE(priv->dp_rx_freed, true);
++
++	if (priv->extend_desc)
++		memset(rx_q->dma_erx, 0, ring);
++	else
++		memset(rx_q->dma_rx, 0, ring);
++	dma_wmb();
++
++	for (i = 0; i < priv->dma_conf.dma_rx_size; i++)
++		pages += !!rx_q->buf_pool[i].page + !!rx_q->buf_pool[i].sec_page;
++	dma_free_rx_skbufs(priv, &priv->dma_conf, 0);
++	rx_q->buf_alloc_num = 0;
++
++	/* the order of __free_dma_rx_desc_resources() */
++	if (xdp_rxq_info_is_reg(&rx_q->xdp_rxq))
++		xdp_rxq_info_unreg(&rx_q->xdp_rxq);
++	page_pool_destroy(rx_q->page_pool);
++	rx_q->page_pool = NULL;
++
++	netdev_info(dev, "qca-dwmac: %u host RX buffers released while the NSS firmware owns the DMA\n",
++		    pages);
++	return 0;
++}
++EXPORT_SYMBOL(qca_dwmac_dp_free_host_rx);
++
+ /**
+  *  stmmac_dma_operation_mode - HW DMA operation mode
+  *  @priv: driver private structure
+@@ -3595,6 +4103,11 @@ static void stmmac_free_irq(struct net_device *dev,
+ 			free_irq(priv->sfty_irq, dev);
+ 		fallthrough;
+ 	case REQ_IRQ_ERR_WOL:
++		/* a claim still held, or a released host RX ring, has the line masked */
++		if (priv->dp_irq_off) {
++			priv->dp_irq_off = false;
++			enable_irq(dev->irq);
++		}
+ 		free_irq(dev->irq, dev);
+ 		fallthrough;
+ 	case REQ_IRQ_ERR_MAC:
+@@ -3913,6 +4426,7 @@ static int __stmmac_open(struct net_device *dev,
+ 		if (priv->dma_conf.tx_queue[i].tbs & STMMAC_TBS_EN)
+ 			dma_conf->tx_queue[i].tbs = priv->dma_conf.tx_queue[i].tbs;
+ 	memcpy(&priv->dma_conf, dma_conf, sizeof(*dma_conf));
++	WRITE_ONCE(priv->dp_rx_freed, false);
+ 
+ 	/* The PHY is suspended when the interface is reopened without
+ 	 * disconnecting the PHY, e.g. on MTU change. IEEE 802.3 allows PHYs
+@@ -4525,11 +5039,17 @@ static netdev_tx_t stmmac_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	struct dma_edesc *tbs_desc = NULL;
+ 	struct dma_desc *desc, *first;
+ 	struct stmmac_tx_queue *tx_q;
++	const struct qca_dwmac_dp_owner *owner;
+ 	bool has_vlan, set_ic;
+ 	int entry, first_tx;
+ 	dma_addr_t des;
+ 	u32 sdu_len;
+ 
++	/* pairs with the smp_store_release() in qca_dwmac_dp_claim() */
++	owner = smp_load_acquire(&priv->dp_owner);
++	if (unlikely(owner))
++		return owner->xmit(skb, priv->dp_ctx);
++
+ 	tx_q = &priv->dma_conf.tx_queue[queue];
+ 	txq_stats = &priv->xstats.txq_stats[queue];
+ 	first_tx = tx_q->cur_tx;
+@@ -5281,6 +5801,22 @@ static struct stmmac_xdp_buff *xsk_buff_to_stmmac_ctx(struct xdp_buff *xdp)
+ 	return (struct stmmac_xdp_buff *)xdp;
+ }
+ 
++/* The MAC flags a frame whose EtherType field is below 0x600, so an
++ * 802.3 length, and does not match the frame's size. On a DSA conduit
++ * that field can be the switch's tag instead: the MediaTek tag ahead of
++ * a VLAN tag reads as a length larger than the frame. Keep those frames,
++ * and drop and count the mismatch everywhere else, as before.
++ */
++static int stmmac_rx_len_mismatch(struct stmmac_priv *priv, int status)
++{
++	status &= ~len_mismatch;
++	if (netdev_uses_dsa(priv->dev))
++		return status;
++
++	priv->xstats.rx_length++;
++	return discard_frame;
++}
++
+ static int stmmac_rx_zc(struct stmmac_priv *priv, int limit, u32 queue)
+ {
+ 	struct stmmac_rxq_stats *rxq_stats = &priv->xstats.rxq_stats[queue];
+@@ -5351,6 +5887,8 @@ read_again:
+ 		/* check if managed by the DMA otherwise go ahead */
+ 		if (unlikely(status & dma_own))
+ 			break;
++		if (unlikely(status & len_mismatch))
++			status = stmmac_rx_len_mismatch(priv, status);
+ 
+ 		/* Prefetch the next RX descriptor */
+ 		next_entry = STMMAC_NEXT_ENTRY(rx_q->cur_rx,
+@@ -5550,6 +6088,8 @@ read_again:
+ 		/* check if managed by the DMA otherwise go ahead */
+ 		if (unlikely(status & dma_own))
+ 			break;
++		if (unlikely(status & len_mismatch))
++			status = stmmac_rx_len_mismatch(priv, status);
+ 
+ 		next_entry = STMMAC_NEXT_ENTRY(rx_q->cur_rx,
+ 					       priv->dma_conf.dma_rx_size);
+@@ -5771,6 +6311,18 @@ static int stmmac_napi_poll_rx(struct napi_struct *napi, int budget)
+ 	u32 chan = ch->index;
+ 	int work_done;
+ 
++	/*
++	 * Claimed GMAC whose host RX buffers were released
++	 * (qca_dwmac_dp_free_host_rx()): nothing on the ring is for the host
++	 * until the bounce rebuilds it. Covers release-to-bounce, netpoll and
++	 * busy polling; the interrupt stays masked meanwhile.
++	 */
++	if (unlikely(READ_ONCE(priv->dp_rx_freed))) {
++		if (budget)
++			napi_complete_done(napi, 0);
++		return 0;
++	}
++
+ 	rxq_stats = &priv->xstats.rxq_stats[chan];
+ 	u64_stats_update_begin(&rxq_stats->napi_syncp);
+ 	u64_stats_inc(&rxq_stats->napi.poll);
+@@ -5832,6 +6384,18 @@ static int stmmac_napi_poll_rxtx(struct napi_struct *napi, int budget)
+ 	struct stmmac_txq_stats *txq_stats;
+ 	u32 chan = ch->index;
+ 
++	/*
++	 * Claimed GMAC whose host RX buffers were released
++	 * (qca_dwmac_dp_free_host_rx()): nothing on the ring is for the host
++	 * until the bounce rebuilds it. Covers release-to-bounce, netpoll and
++	 * busy polling; the interrupt stays masked meanwhile.
++	 */
++	if (unlikely(READ_ONCE(priv->dp_rx_freed))) {
++		if (budget)
++			napi_complete_done(napi, 0);
++		return 0;
++	}
++
+ 	rxq_stats = &priv->xstats.rxq_stats[chan];
+ 	u64_stats_update_begin(&rxq_stats->napi_syncp);
+ 	u64_stats_inc(&rxq_stats->napi.poll);
+@@ -6764,6 +7328,19 @@ static int stmmac_bpf(struct net_device *dev, struct netdev_bpf *bpf)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+ 
++	/*
++	 * Installing a program or a pool releases and reopens the rings,
++	 * which on a claimed GMAC napi_disable()s the queues the claim
++	 * already disabled (see stmmac_reinit_refuse_claimed()). A claim is
++	 * only taken without either, so removing one is a no-op: let it be.
++	 */
++	if (READ_ONCE(priv->dp_owner) &&
++	    ((bpf->command == XDP_SETUP_PROG && bpf->prog) ||
++	     (bpf->command == XDP_SETUP_XSK_POOL && bpf->xsk.pool))) {
++		netdev_warn(dev, "the NSS firmware owns the DMA, not changing XDP on it\n");
++		return -EBUSY;
++	}
++
+ 	switch (bpf->command) {
+ 	case XDP_SETUP_PROG:
+ 		return stmmac_xdp_set_prog(priv, bpf->prog, bpf->extack);
+@@ -6992,6 +7569,7 @@ int stmmac_xdp_open(struct net_device *dev)
+ 			   __func__);
+ 		goto init_error;
+ 	}
++	WRITE_ONCE(priv->dp_rx_freed, false);
+ 
+ 	stmmac_reset_queues_param(priv);
+ 
+@@ -7112,6 +7690,7 @@ int stmmac_xsk_wakeup(struct net_device *dev, u32 queue, u32 flags)
+ static void stmmac_get_stats64(struct net_device *dev, struct rtnl_link_stats64 *stats)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
++	const struct qca_dwmac_dp_owner *owner;
+ 	u32 tx_cnt = priv->plat->tx_queues_to_use;
+ 	u32 rx_cnt = priv->plat->rx_queues_to_use;
+ 	unsigned int start;
+@@ -7160,6 +7739,26 @@ static void stmmac_get_stats64(struct net_device *dev, struct rtnl_link_stats64
+ 	stats->rx_crc_errors = priv->xstats.rx_crc_errors;
+ 	stats->rx_over_errors = priv->xstats.rx_overflow_cntr;
+ 	stats->rx_missed_errors = priv->xstats.rx_missed_cntr;
++
++	/*
++	 * Traffic the NSS firmware carried while it owned the DMA, which
++	 * the host path never sees: finished claims are folded into
++	 * dp_stats at release, the live claim's share comes from its owner.
++	 * After the host fill, whose error fields are assignments.
++	 */
++	spin_lock_bh(&priv->dp_stats_lock);
++	owner = priv->dp_owner;
++	if (owner && owner->get_stats64) {
++		struct rtnl_link_stats64 d = {};
++
++		owner->get_stats64(priv->dp_ctx, &d, false);
++		stmmac_dp_stats_add(stats, &d);
++	}
++	stmmac_dp_stats_add(stats, &priv->dp_stats);
++	spin_unlock_bh(&priv->dp_stats_lock);
++
++	/* drops of the NSS data plane before the firmware (qca-nss-drv) */
++	stats->tx_dropped += DEV_STATS_READ(dev, tx_dropped);
+ }
+ 
+ static const struct net_device_ops stmmac_netdev_ops = {
+@@ -7402,11 +8001,34 @@ static void stmmac_napi_del(struct net_device *dev)
+ 	}
+ }
+ 
++/*
++ * A claimed GMAC runs on the NSS firmware's descriptor rings. Reopening
++ * it here, as a ring or channel change does, bypasses the netdev
++ * notifiers the owner releases the claim on: stmmac_release() would
++ * napi_disable() the queues the claim already disabled, which blocks for
++ * good with rtnl held. MTU changes go through NETDEV_PRECHANGEMTU
++ * instead; these have no event to hook, so refuse them.
++ */
++static int stmmac_reinit_refuse_claimed(struct net_device *dev)
++{
++	struct stmmac_priv *priv = netdev_priv(dev);
++
++	if (!priv->dp_owner)
++		return 0;
++
++	netdev_warn(dev, "the NSS firmware owns the DMA, not reconfiguring it\n");
++	return -EBUSY;
++}
++
+ int stmmac_reinit_queues(struct net_device *dev, u32 rx_cnt, u32 tx_cnt)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+ 	int ret = 0, i;
+ 
++	ret = stmmac_reinit_refuse_claimed(dev);
++	if (ret)
++		return ret;
++
+ 	if (netif_running(dev))
+ 		stmmac_release(dev);
+ 
+@@ -7430,7 +8052,11 @@ int stmmac_reinit_queues(struct net_device *dev, u32 rx_cnt, u32 tx_cnt)
+ int stmmac_reinit_ringparam(struct net_device *dev, u32 rx_size, u32 tx_size)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+-	int ret = 0;
++	int ret;
++
++	ret = stmmac_reinit_refuse_claimed(dev);
++	if (ret)
++		return ret;
+ 
+ 	if (netif_running(dev))
+ 		stmmac_release(dev);
+@@ -7511,6 +8137,8 @@ int stmmac_dvr_probe(struct device *device,
+ 		u64_stats_init(&priv->xstats.txq_stats[i].q_syncp);
+ 		u64_stats_init(&priv->xstats.txq_stats[i].napi_syncp);
+ 	}
++	mutex_init(&priv->dp_link_lock);
++	spin_lock_init(&priv->dp_stats_lock);
+ 
+ 	priv->xstats.pcpu_stats =
+ 		devm_netdev_alloc_pcpu_stats(device, struct stmmac_pcpu_stats);
+@@ -7836,6 +8464,13 @@ int stmmac_suspend(struct device *dev)
+ 	if (!ndev || !netif_running(ndev))
+ 		goto suspend_bsp;
+ 
++	/*
++	 * Resume restarts the host DMA in place, on rings that the NSS
++	 * firmware owns or whose buffers were released for it.
++	 */
++	if (priv->dp_owner || priv->dp_rx_freed)
++		return -EBUSY;
++
+ 	mutex_lock(&priv->lock);
+ 
+ 	netif_device_detach(ndev);
+diff --git a/drivers/net/ifb.c b/drivers/net/ifb.c
+index 0534d24..6e877d9 100644
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -151,6 +151,32 @@ resched:
+ 
+ }
+ 
++void ifb_update_offload_stats(struct net_device *dev, struct pcpu_sw_netstats *offload_stats)
++{
++	struct ifb_dev_private *dp;
++	struct ifb_q_private *txp;
++
++	if (!dev || !offload_stats)
++		return;
++
++	if (!(dev->priv_flags_ext & IFF_EXT_IFB))
++		return;
++
++	dp = netdev_priv(dev);
++	txp = dp->tx_private;
++
++	u64_stats_update_begin(&txp->rx_stats.sync);
++	txp->rx_stats.packets += u64_stats_read(&offload_stats->rx_packets);
++	txp->rx_stats.bytes += u64_stats_read(&offload_stats->rx_bytes);
++	u64_stats_update_end(&txp->rx_stats.sync);
++
++	u64_stats_update_begin(&txp->tx_stats.sync);
++	txp->tx_stats.packets += u64_stats_read(&offload_stats->tx_packets);
++	txp->tx_stats.bytes += u64_stats_read(&offload_stats->tx_bytes);
++	u64_stats_update_end(&txp->tx_stats.sync);
++}
++EXPORT_SYMBOL(ifb_update_offload_stats);
++
+ static void ifb_stats64(struct net_device *dev,
+ 			struct rtnl_link_stats64 *stats)
+ {
+@@ -325,6 +351,7 @@ static void ifb_setup(struct net_device *dev)
+ 	dev->flags |= IFF_NOARP;
+ 	dev->flags &= ~IFF_MULTICAST;
+ 	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
++	dev->priv_flags_ext |= IFF_EXT_IFB;
+ 	netif_keep_dst(dev);
+ 	eth_hw_addr_random(dev);
+ 	dev->needs_free_netdev = true;
+diff --git a/drivers/net/ppp/ppp_generic.c b/drivers/net/ppp/ppp_generic.c
+index 14fa87a..c1b8858 100644
+--- a/drivers/net/ppp/ppp_generic.c
++++ b/drivers/net/ppp/ppp_generic.c
+@@ -50,6 +50,7 @@
+ #include <net/slhc_vj.h>
+ #include <linux/atomic.h>
+ #include <linux/refcount.h>
++#include <linux/if_pppox.h>
+ 
+ #include <linux/nsproxy.h>
+ #include <net/net_namespace.h>
+@@ -260,6 +261,25 @@ struct ppp_net {
+ #define seq_before(a, b)	((s32)((a) - (b)) < 0)
+ #define seq_after(a, b)		((s32)((a) - (b)) > 0)
+ 
++
++/*
++ * Registration/Unregistration methods
++ * for PPP channel connect and disconnect event notifications.
++ */
++RAW_NOTIFIER_HEAD(ppp_channel_connection_notifier_list);
++
++void ppp_channel_connection_register_notify(struct notifier_block *nb)
++{
++	raw_notifier_chain_register(&ppp_channel_connection_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(ppp_channel_connection_register_notify);
++
++void ppp_channel_connection_unregister_notify(struct notifier_block *nb)
++{
++	raw_notifier_chain_unregister(&ppp_channel_connection_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(ppp_channel_connection_unregister_notify);
++
+ /* Prototypes. */
+ static int ppp_unattached_ioctl(struct net *net, struct ppp_file *pf,
+ 			struct file *file, unsigned int cmd, unsigned long arg);
+@@ -3543,6 +3563,7 @@ ppp_connect_channel(struct channel *pch, int unit)
+ 	struct ppp_net *pn;
+ 	int ret = -ENXIO;
+ 	int hdrlen;
++	int notify = 0;
+ 
+ 	pn = ppp_pernet(pch->chan_net);
+ 
+@@ -3579,6 +3600,7 @@ ppp_connect_channel(struct channel *pch, int unit)
+ 	++ppp->n_channels;
+ 	rcu_assign_pointer(pch->ppp, ppp);
+ 	refcount_inc(&ppp->file.refcnt);
++	notify = 1;
+ 	ppp_unlock(ppp);
+ 	ret = 0;
+ 
+@@ -3586,6 +3608,14 @@ ppp_connect_channel(struct channel *pch, int unit)
+ 	spin_unlock(&pch->upl);
+  out:
+ 	mutex_unlock(&pn->all_ppp_mutex);
++
++	if (notify) {
++		dev_hold(ppp->dev);
++		raw_notifier_call_chain(&ppp_channel_connection_notifier_list,
++					PPP_CHANNEL_CONNECT, ppp->dev);
++		dev_put(ppp->dev);
++	}
++
+ 	return ret;
+ }
+ 
+@@ -3602,6 +3632,11 @@ ppp_disconnect_channel(struct channel *pch)
+ 	ppp = rcu_replace_pointer(pch->ppp, NULL, lockdep_is_held(&pch->upl));
+ 	spin_unlock(&pch->upl);
+ 	if (ppp) {
++		dev_hold(ppp->dev);
++		raw_notifier_call_chain(&ppp_channel_connection_notifier_list,
++					PPP_CHANNEL_DISCONNECT, ppp->dev);
++		dev_put(ppp->dev);
++
+ 		/* remove it from the ppp unit's list */
+ 		ppp_lock(ppp);
+ 		list_del_rcu(&pch->clist);
+@@ -3693,6 +3728,262 @@ static void *unit_find(struct idr *p, int n)
+ 	return idr_find(p, n);
+ }
+ 
++/* Updates the PPP interface statistics. */
++void ppp_update_stats(struct net_device *dev, unsigned long rx_packets,
++		      unsigned long rx_bytes, unsigned long tx_packets,
++		      unsigned long tx_bytes, unsigned long rx_errors,
++		      unsigned long tx_errors, unsigned long rx_dropped,
++		      unsigned long tx_dropped)
++{
++	struct ppp *ppp;
++	struct pcpu_sw_netstats *tstats;
++
++	if (!dev)
++		return;
++
++	if (dev->type != ARPHRD_PPP)
++		return;
++
++	ppp = netdev_priv(dev);
++
++	tstats = this_cpu_ptr(dev->tstats);
++	u64_stats_update_begin(&tstats->syncp);
++	u64_stats_add(&tstats->tx_bytes, tx_bytes);
++	u64_stats_add(&tstats->tx_packets, tx_packets);
++	u64_stats_add(&tstats->rx_bytes, rx_bytes);
++	u64_stats_add(&tstats->rx_packets, rx_packets);
++	u64_stats_update_end(&tstats->syncp);
++
++	ppp_xmit_lock(ppp);
++	DEV_STATS_ADD(dev, tx_errors, tx_errors);
++	DEV_STATS_ADD(dev, tx_dropped, tx_dropped);
++	if (tx_packets)
++		ppp->last_xmit = jiffies;
++	ppp_xmit_unlock(ppp);
++
++	ppp_recv_lock(ppp);
++	DEV_STATS_ADD(dev, rx_errors, rx_errors);
++	DEV_STATS_ADD(dev, rx_dropped, rx_dropped);
++	if (rx_packets)
++		ppp->last_recv = jiffies;
++	ppp_recv_unlock(ppp);
++}
++
++/* Returns >0 if the device is a multilink PPP netdevice, 0 if not or < 0 if
++ * the device is not PPP.
++ */
++int ppp_is_multilink(struct net_device *dev)
++{
++	struct ppp *ppp;
++	unsigned int flags;
++
++	if (!dev)
++		return -1;
++
++	if (dev->type != ARPHRD_PPP)
++		return -1;
++
++	ppp = netdev_priv(dev);
++	ppp_lock(ppp);
++	flags = ppp->flags;
++	ppp_unlock(ppp);
++
++	if (flags & SC_MULTILINK)
++		return 1;
++
++	return 0;
++}
++EXPORT_SYMBOL(ppp_is_multilink);
++
++/* __ppp_is_multilink()
++ *	Lockless variant of ppp_is_multilink().
++ *
++ * For callers that already hold the ppp lock, or that run in a context
++ * where taking it would deadlock against the xmit path.
++ */
++int __ppp_is_multilink(struct net_device *dev)
++{
++	struct ppp *ppp;
++
++	if (!dev)
++		return -1;
++
++	if (dev->type != ARPHRD_PPP)
++		return -1;
++
++	ppp = netdev_priv(dev);
++
++	if (ppp->flags & SC_MULTILINK)
++		return 1;
++
++	return 0;
++}
++EXPORT_SYMBOL(__ppp_is_multilink);
++
++/* ppp_channel_get_protocol()
++ *	Call this to obtain the underlying protocol of the PPP channel,
++ *	e.g. PX_PROTO_OE
++ *
++ * NOTE: Some channels do not use PX sockets so the protocol value may be very
++ * different for them.
++ * NOTE: -1 indicates failure.
++ * NOTE: Once you know the channel protocol you may then either cast 'chan' to
++ * its sub-class or use the channel protocol specific API's as provided by that
++ * channel sub type.
++ */
++int ppp_channel_get_protocol(struct ppp_channel *chan)
++{
++	if (!chan->ops->get_channel_protocol)
++		return -1;
++
++	return chan->ops->get_channel_protocol(chan);
++}
++EXPORT_SYMBOL(ppp_channel_get_protocol);
++
++/* Check if ppp xmit lock is on hold */
++bool ppp_is_xmit_locked(struct net_device *dev)
++{
++	struct ppp *ppp;
++
++	if (!dev)
++		return false;
++
++	if (dev->type != ARPHRD_PPP)
++		return false;
++
++	ppp = netdev_priv(dev);
++	if (!ppp)
++		return false;
++
++	if (spin_is_locked(&(ppp)->wlock))
++		return true;
++
++	return false;
++}
++EXPORT_SYMBOL(ppp_is_xmit_locked);
++
++/* ppp_hold_channels()
++ *	Returns the PPP channels of the PPP device, storing each one into
++ *	channels[].
++ *
++ * channels[] has chan_sz elements.
++ * This function returns the number of channels stored, up to chan_sz.
++ * It will return < 0 if the device is not PPP.
++ *
++ * You MUST release the channels using ppp_release_channels().
++ */
++int ppp_hold_channels(struct net_device *dev, struct ppp_channel *channels[],
++		      unsigned int chan_sz)
++{
++	struct ppp *ppp;
++	int c;
++	struct channel *pch;
++
++	if (!dev)
++		return -1;
++
++	if (dev->type != ARPHRD_PPP)
++		return -1;
++
++	ppp = netdev_priv(dev);
++
++	c = 0;
++	ppp_lock(ppp);
++	list_for_each_entry(pch, &ppp->channels, clist) {
++		struct ppp_channel *chan;
++
++		if (!pch->chan) {
++			/* Channel is going / gone away */
++			continue;
++		}
++
++		if (c == chan_sz) {
++			/* No space to record channel */
++			ppp_unlock(ppp);
++			return c;
++		}
++
++		/* Hold the channel, if supported */
++		chan = pch->chan;
++		if (!chan->ops->hold)
++			continue;
++
++		chan->ops->hold(chan);
++
++		 /* Record the channel */
++		channels[c++] = chan;
++	}
++	ppp_unlock(ppp);
++	return c;
++}
++EXPORT_SYMBOL(ppp_hold_channels);
++
++/* __ppp_hold_channels()
++ *	Lockless variant of ppp_hold_channels().
++ *
++ * Same contract - the channels must be released with
++ * ppp_release_channels() - but the ppp lock is not taken, for callers
++ * that already hold it or that would deadlock against the xmit path.
++ */
++int __ppp_hold_channels(struct net_device *dev, struct ppp_channel *channels[],
++			unsigned int chan_sz)
++{
++	struct ppp *ppp;
++	int c;
++	struct channel *pch;
++
++	if (!dev)
++		return -1;
++
++	if (dev->type != ARPHRD_PPP)
++		return -1;
++
++	ppp = netdev_priv(dev);
++
++	c = 0;
++	list_for_each_entry(pch, &ppp->channels, clist) {
++		struct ppp_channel *chan;
++
++		if (!pch->chan) {
++			/* Channel is going / gone away */
++			continue;
++		}
++
++		if (c == chan_sz) {
++			/* No space to record channel */
++			return c;
++		}
++
++		/* Hold the channel, if supported */
++		chan = pch->chan;
++		if (!chan->ops->hold)
++			continue;
++
++		chan->ops->hold(chan);
++
++		 /* Record the channel */
++		channels[c++] = chan;
++	}
++	return c;
++}
++EXPORT_SYMBOL(__ppp_hold_channels);
++
++/* ppp_release_channels()
++ *	Releases channels
++ */
++void ppp_release_channels(struct ppp_channel *channels[], unsigned int chan_sz)
++{
++	unsigned int c;
++
++	for (c = 0; c < chan_sz; ++c) {
++		struct ppp_channel *chan;
++
++		chan = channels[c];
++		chan->ops->release(chan);
++	}
++}
++EXPORT_SYMBOL(ppp_release_channels);
++
+ /* Module/initialization stuff */
+ 
+ module_init(ppp_init);
+@@ -3709,6 +4000,7 @@ EXPORT_SYMBOL(ppp_input_error);
+ EXPORT_SYMBOL(ppp_output_wakeup);
+ EXPORT_SYMBOL(ppp_register_compressor);
+ EXPORT_SYMBOL(ppp_unregister_compressor);
++EXPORT_SYMBOL(ppp_update_stats);
+ MODULE_DESCRIPTION("Generic PPP layer driver");
+ MODULE_LICENSE("GPL");
+ MODULE_ALIAS_CHARDEV(PPP_MAJOR, 0);
+diff --git a/drivers/net/ppp/pppoe.c b/drivers/net/ppp/pppoe.c
+index 8c972db..fc91e5d 100644
+--- a/drivers/net/ppp/pppoe.c
++++ b/drivers/net/ppp/pppoe.c
+@@ -62,6 +62,7 @@
+ #include <linux/inetdevice.h>
+ #include <linux/etherdevice.h>
+ #include <linux/skbuff.h>
++#include <linux/if_arp.h>
+ #include <linux/init.h>
+ #include <linux/if_ether.h>
+ #include <linux/if_pppox.h>
+@@ -88,7 +89,7 @@
+ static int __pppoe_xmit(struct sock *sk, struct sk_buff *skb);
+ 
+ static const struct proto_ops pppoe_ops;
+-static const struct ppp_channel_ops pppoe_chan_ops;
++static const struct pppoe_channel_ops pppoe_chan_ops;
+ 
+ /* per-net private data for this module */
+ static unsigned int pppoe_net_id __read_mostly;
+@@ -701,7 +702,7 @@ static int pppoe_connect(struct socket *sock, struct sockaddr *uservaddr,
+ 
+ 		po->chan.mtu = dev->mtu - sizeof(struct pppoe_hdr) - 2;
+ 		po->chan.private = sk;
+-		po->chan.ops = &pppoe_chan_ops;
++		po->chan.ops = (struct ppp_channel_ops *)&pppoe_chan_ops;
+ 		po->chan.direct_xmit = true;
+ 
+ 		error = ppp_register_net_channel(dev_net(dev), &po->chan);
+@@ -1007,9 +1008,80 @@ static int pppoe_fill_forward_path(struct net_device_path_ctx *ctx,
+ 	return 0;
+ }
+ 
+-static const struct ppp_channel_ops pppoe_chan_ops = {
+-	.start_xmit = pppoe_xmit,
+-	.fill_forward_path = pppoe_fill_forward_path,
++/************************************************************************
++ *
++ * function called by generic PPP driver to hold channel
++ *
++ ***********************************************************************/
++static void pppoe_hold_chan(struct ppp_channel *chan)
++{
++	struct sock *sk = (struct sock *)chan->private;
++
++	sock_hold(sk);
++}
++
++/************************************************************************
++ *
++ * function called by generic PPP driver to release channel
++ *
++ ***********************************************************************/
++static void pppoe_release_chan(struct ppp_channel *chan)
++{
++	struct sock *sk = (struct sock *)chan->private;
++
++	sock_put(sk);
++}
++
++/************************************************************************
++ *
++ * function called to get the channel protocol type
++ *
++ ***********************************************************************/
++static int pppoe_get_channel_protocol(struct ppp_channel *chan)
++{
++	return PX_PROTO_OE;
++}
++
++/************************************************************************
++ *
++ * function called to get the PPPoE channel addressing
++ * NOTE: This function returns a HOLD to the netdevice
++ *
++ ***********************************************************************/
++static int pppoe_get_addressing(struct ppp_channel *chan,
++				 struct pppoe_opt *addressing)
++{
++	struct sock *sk = (struct sock *)chan->private;
++	struct pppox_sock *po = pppox_sk(sk);
++	int err = 0;
++
++	*addressing = po->proto.pppoe;
++	if (!addressing->dev)
++		return -ENODEV;
++
++	dev_hold(addressing->dev);
++	return err;
++}
++
++/* pppoe_channel_addressing_get()
++ *	Return PPPoE channel specific addressing information.
++ */
++int pppoe_channel_addressing_get(struct ppp_channel *chan,
++				  struct pppoe_opt *addressing)
++{
++	return pppoe_get_addressing(chan, addressing);
++}
++EXPORT_SYMBOL(pppoe_channel_addressing_get);
++
++static const struct pppoe_channel_ops pppoe_chan_ops = {
++	/* PPPoE specific channel ops */
++	.get_addressing = pppoe_get_addressing,
++	/* General ppp channel ops */
++	.ops.start_xmit = pppoe_xmit,
++	.ops.get_channel_protocol = pppoe_get_channel_protocol,
++	.ops.hold = pppoe_hold_chan,
++	.ops.release = pppoe_release_chan,
++	.ops.fill_forward_path = pppoe_fill_forward_path,
+ };
+ 
+ static int pppoe_recvmsg(struct socket *sock, struct msghdr *m,
+diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+index 172273a..2983897 100644
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -932,6 +932,7 @@ static int tun_net_init(struct net_device *dev)
+ 			     ~(NETIF_F_HW_VLAN_CTAG_TX |
+ 			       NETIF_F_HW_VLAN_STAG_TX);
+ 	dev->lltx = true;
++	dev->priv_flags_ext |= IFF_EXT_TUN_TAP;
+ 
+ 	tun->flags = (tun->flags & ~TUN_FEATURES) |
+ 		      (ifr->ifr_flags & TUN_FEATURES);
+diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
+index 3daa3f6..256bb95 100644
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -69,6 +69,9 @@ struct net_bridge;
+ void brioctl_set(int (*hook)(struct net *net, unsigned int cmd,
+ 			     void __user *uarg));
+ int br_ioctl_call(struct net *net, unsigned int cmd, void __user *uarg);
++extern void br_dev_update_stats(struct net_device *dev,
++				struct rtnl_link_stats64 *nlstats);
++extern bool br_is_hairpin_enabled(struct net_device *dev);
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_IGMP_SNOOPING)
+ int br_multicast_list_adjacent(struct net_device *dev,
+@@ -123,6 +126,11 @@ int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid,
+ bool br_mst_enabled(const struct net_device *dev);
+ int br_mst_get_info(const struct net_device *dev, u16 msti, unsigned long *vids);
+ int br_mst_get_state(const struct net_device *dev, u16 msti, u8 *state);
++
++extern struct net_device *br_fdb_find_vid_by_mac(struct net_device *dev, u8 *mac, u16 *vid);
++extern int br_dev_is_vlan_filter_enabled(struct net_device *dev);
++extern int br_vlan_update_stats(struct net_device* dev, u32 vid, u64 rx_bytes, u64 rx_packets, u64 tx_bytes, u64 tx_packets);
++extern int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid, struct bridge_vlan_info *p_vinfo);
+ #else
+ static inline bool br_vlan_enabled(const struct net_device *dev)
+ {
+@@ -144,8 +152,22 @@ static inline int br_vlan_get_pvid_rcu(const struct net_device *dev, u16 *p_pvid
+ 	return -EINVAL;
+ }
+ 
+-static inline int br_vlan_get_info(const struct net_device *dev, u16 vid,
+-				   struct bridge_vlan_info *p_vinfo)
++static inline int br_vlan_get_info(const struct net_device *dev, u16 vid, struct bridge_vlan_info *p_vinfo)
++{
++	return -EINVAL;
++}
++
++static inline struct net_device *br_fdb_find_vid_by_mac(struct net_device *dev, u8 *mac, u16 *vid)
++{
++	return NULL;
++}
++
++static inline int br_dev_is_vlan_filter_enabled(struct net_device *dev)
++{
++	return -EINVAL;
++}
++
++static inline int br_vlan_update_stats(struct net_device* dev, u32 vid, u64 rx_bytes, u64 rx_packets, u64 tx_bytes, u64 tx_packets)
+ {
+ 	return -EINVAL;
+ }
+@@ -211,4 +233,34 @@ static inline clock_t br_get_ageing_time(const struct net_device *br_dev)
+ }
+ #endif
+ 
++/* QCA NSS ECM support - Start */
++extern struct net_device *br_port_dev_get(struct net_device *dev,
++					  unsigned char *addr,
++					  struct sk_buff *skb,
++					  unsigned int cookie);
++extern void br_fdb_entry_refresh(struct net_device *dev, const char *addr, __u16 vid);
++extern struct net_bridge_fdb_entry *br_fdb_has_entry(struct net_device *dev,
++						     const char *addr,
++						     __u16 vid);
++extern void br_fdb_update_register_notify(struct notifier_block *nb);
++extern void br_fdb_update_unregister_notify(struct notifier_block *nb);
++
++#define BR_FDB_EVENT_ADD     0x01
++#define BR_FDB_EVENT_DEL     0x02
++
++struct br_fdb_event {
++	struct net_device *dev;
++	unsigned char      addr[6];
++	unsigned char      is_local;
++	struct net_bridge *br;
++	struct net_device *orig_dev;
++};
++extern void br_fdb_register_notify(struct notifier_block *nb);
++extern void br_fdb_unregister_notify(struct notifier_block *nb);
++/* QCA NSS ECM support - End */
++
++/* QCA NSS bridge-mgr support - Start */
++extern struct net_device *br_fdb_bridge_dev_get_and_hold(struct net_bridge *br);
++/* QCA NSS bridge-mgr support - End */
++
+ #endif
+diff --git a/include/linux/if_pppox.h b/include/linux/if_pppox.h
+index db45d6f..671ca6a 100644
+--- a/include/linux/if_pppox.h
++++ b/include/linux/if_pppox.h
+@@ -91,4 +91,17 @@ enum {
+     PPPOX_DEAD		= 16  /* dead, useless, please clean me up!*/
+ };
+ 
++/*
++ * PPPoE Channel specific operations
++ */
++struct pppoe_channel_ops {
++	/* Must be first - general to all PPP channels */
++	struct ppp_channel_ops ops;
++	int (*get_addressing)(struct ppp_channel *, struct pppoe_opt *);
++};
++
++/* Return PPPoE channel specific addressing information */
++extern int pppoe_channel_addressing_get(struct ppp_channel *chan,
++					 struct pppoe_opt *addressing);
++
+ #endif /* !(__LINUX_IF_PPPOX_H) */
+diff --git a/include/linux/if_vlan.h b/include/linux/if_vlan.h
+index 89472ba..031648a 100644
+--- a/include/linux/if_vlan.h
++++ b/include/linux/if_vlan.h
+@@ -138,7 +138,10 @@ extern struct net_device *__vlan_find_dev_deep_rcu(struct net_device *real_dev,
+ extern int vlan_for_each(struct net_device *dev,
+ 			 int (*action)(struct net_device *dev, int vid,
+ 				       void *arg), void *arg);
++extern void __vlan_dev_update_accel_stats(struct net_device *dev,
++				    struct rtnl_link_stats64 *stats); /* QCA NSS ECM support */
+ extern struct net_device *vlan_dev_real_dev(const struct net_device *dev);
++extern struct net_device *vlan_dev_next_dev(const struct net_device *dev); /* QCA NSS ECM support */
+ extern u16 vlan_dev_vlan_id(const struct net_device *dev);
+ extern __be16 vlan_dev_vlan_proto(const struct net_device *dev);
+ 
+@@ -242,6 +245,12 @@ static inline bool is_vlan_dev(const struct net_device *dev)
+ 	return false;
+ }
+ 
++static inline void __vlan_dev_update_accel_stats(struct net_device *dev,
++					   struct rtnl_link_stats64 *stats)
++{
++
++} /* QCA NSS ECM support */
++
+ static inline struct net_device *
+ __vlan_find_dev_deep_rcu(struct net_device *real_dev,
+ 		     __be16 vlan_proto, u16 vlan_id)
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index 48cf3f4..631dccf 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -652,6 +652,36 @@ enum netdev_queue_state_t {
+ 	__QUEUE_STATE_FROZEN,
+ };
+ 
++/**
++ * enum netdev_priv_flags_ext - &struct net_device priv_flags_ext
++ *
++ * These flags are used to check for device type and can be
++ * set and used by the drivers
++ *
++ * @IFF_EXT_TUN_TAP: device is a TUN/TAP device
++ * @IFF_EXT_PPP_L2TPV2: device is a L2TPV2 device
++ * @IFF_EXT_PPP_L2TPV3: device is a L2TPV3 device
++ * @IFF_EXT_PPP_PPTP: device is a PPTP device
++ * @IFF_EXT_GRE_V4_TAP: device is a GRE IPv4 TAP device
++ * @IFF_EXT_GRE_V6_TAP: device is a GRE IPv6 TAP device
++ * @IFF_EXT_IFB: device is an IFB device
++ * @IFF_EXT_MAPT: device is an MAPT device
++ * @IFF_EXT_HW_NO_OFFLOAD: device is an NON Offload device
++ * @IFF_EXT_L2TPV3: device is a L2TPV3 Ethernet device
++ */
++enum netdev_priv_flags_ext {
++	IFF_EXT_TUN_TAP			= 1<<0,
++	IFF_EXT_PPP_L2TPV2		= 1<<1,
++	IFF_EXT_PPP_L2TPV3		= 1<<2,
++	IFF_EXT_PPP_PPTP		= 1<<3,
++	IFF_EXT_GRE_V4_TAP		= 1<<4,
++	IFF_EXT_GRE_V6_TAP		= 1<<5,
++	IFF_EXT_IFB			= 1<<6,
++	IFF_EXT_MAPT			= 1<<7,
++	IFF_EXT_HW_NO_OFFLOAD		= 1<<8,
++	IFF_EXT_ETH_L2TPV3		= 1<<9,
++};
++
+ #define QUEUE_STATE_DRV_XOFF	(1 << __QUEUE_STATE_DRV_XOFF)
+ #define QUEUE_STATE_STACK_XOFF	(1 << __QUEUE_STATE_STACK_XOFF)
+ #define QUEUE_STATE_FROZEN	(1 << __QUEUE_STATE_FROZEN)
+@@ -2464,6 +2494,7 @@ struct net_device {
+ 	unsigned long		change_proto_down:1;
+ 	unsigned long		netns_immutable:1;
+ 	unsigned long		fcoe_mtu:1;
++	unsigned int		priv_flags_ext;
+ 
+ 	struct list_head	net_notifier_list;
+ 
+@@ -3197,6 +3228,10 @@ enum netdev_cmd {
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_USED,
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_DELTA,
+ 	NETDEV_XDP_FEAT_CHANGE,
++	/* QCA NSS ECM Support - Start */
++	NETDEV_BR_JOIN,
++	NETDEV_BR_LEAVE,
++	/* QCA NSS ECM Support - End */
+ };
+ const char *netdev_cmd_to_name(enum netdev_cmd cmd);
+ 
+@@ -5015,6 +5050,15 @@ void dev_uc_unsync(struct net_device *to, struct net_device *from);
+ void dev_uc_flush(struct net_device *dev);
+ void dev_uc_init(struct net_device *dev);
+ 
++/**
++ *  ifb_update_offload_stats - Update the IFB interface stats
++ *  @dev: IFB device to update the stats
++ *  @offload_stats: per CPU stats structure
++ *
++ *  Allows update of IFB stats when flows are offloaded to an accelerator.
++ **/
++void ifb_update_offload_stats(struct net_device *dev, struct pcpu_sw_netstats *offload_stats);
++
+ /**
+  *  __dev_uc_sync - Synchronize device's unicast list
+  *  @dev:  device to sync
+@@ -5583,6 +5627,11 @@ static inline bool netif_is_failover_slave(const struct net_device *dev)
+ 	return dev->priv_flags & IFF_FAILOVER_SLAVE;
+ }
+ 
++static inline bool netif_is_ifb_dev(const struct net_device *dev)
++{
++	return dev->priv_flags_ext & IFF_EXT_IFB;
++}
++
+ /* This device needs to keep skb dst for qdisc enqueue or ndo_start_xmit() */
+ static inline void netif_keep_dst(struct net_device *dev)
+ {
+diff --git a/include/linux/ppp_channel.h b/include/linux/ppp_channel.h
+index f73fbea..a75c771 100644
+--- a/include/linux/ppp_channel.h
++++ b/include/linux/ppp_channel.h
+@@ -19,6 +19,10 @@
+ #include <linux/skbuff.h>
+ #include <linux/poll.h>
+ #include <net/net_namespace.h>
++#include <linux/notifier.h>
++
++#define PPP_CHANNEL_DISCONNECT	0
++#define PPP_CHANNEL_CONNECT	1
+ 
+ struct net_device_path;
+ struct net_device_path_ctx;
+@@ -30,6 +34,14 @@ struct ppp_channel_ops {
+ 	int	(*start_xmit)(struct ppp_channel *, struct sk_buff *);
+ 	/* Handle an ioctl call that has come in via /dev/ppp. */
+ 	int	(*ioctl)(struct ppp_channel *, unsigned int, unsigned long);
++	/* Get channel protocol type, one of PX_PROTO_XYZ or specific to
++	 * the channel subtype
++	 */
++	int (*get_channel_protocol)(struct ppp_channel *);
++	/* Hold the channel from being destroyed */
++	void (*hold)(struct ppp_channel *);
++	/* Release hold on the channel */
++	void (*release)(struct ppp_channel *);
+ 	int	(*fill_forward_path)(struct net_device_path_ctx *,
+ 				     struct net_device_path *,
+ 				     const struct ppp_channel *);
+@@ -75,6 +87,47 @@ extern int ppp_unit_number(struct ppp_channel *);
+ /* Get the device name associated with a channel, or NULL if none */
+ extern char *ppp_dev_name(struct ppp_channel *);
+ 
++/* Call this to obtain the underlying protocol of the PPP channel,
++ * e.g. PX_PROTO_OE
++ */
++extern int ppp_channel_get_protocol(struct ppp_channel *);
++
++/* Release hold on PPP channels */
++extern void ppp_release_channels(struct ppp_channel *channels[],
++				 unsigned int chan_sz);
++
++/* Hold PPP channels for the PPP device */
++extern int __ppp_hold_channels(struct net_device *dev,
++			       struct ppp_channel *channels[],
++			       unsigned int chan_sz);
++
++extern int __ppp_is_multilink(struct net_device *dev);
++
++extern int ppp_hold_channels(struct net_device *dev,
++				struct ppp_channel *channels[],
++				unsigned int chan_sz);
++
++/* Test if ppp xmit lock is locked */
++extern bool ppp_is_xmit_locked(struct net_device *dev);
++
++/* Test if the ppp device is a multi-link ppp device */
++extern int ppp_is_multilink(struct net_device *dev);
++
++/* Register the PPP channel connect notifier */
++extern void ppp_channel_connection_register_notify(struct notifier_block *nb);
++
++/* Unregister the PPP channel connect notifier */
++extern void ppp_channel_connection_unregister_notify(struct notifier_block *nb);
++
++/* Update statistics of the PPP net_device by incrementing related
++ * statistics field value with corresponding parameter
++ */
++extern void ppp_update_stats(struct net_device *dev, unsigned long rx_packets,
++			     unsigned long rx_bytes, unsigned long tx_packets,
++			     unsigned long tx_bytes, unsigned long rx_errors,
++			     unsigned long tx_errors, unsigned long rx_dropped,
++			     unsigned long tx_dropped);
++
+ /*
+  * SMP locking notes:
+  * The channel code must ensure that when it calls ppp_unregister_channel,
+diff --git a/include/linux/soc/qcom/qca_dwmac.h b/include/linux/soc/qcom/qca_dwmac.h
+new file mode 100644
+index 0000000..aac69f1
+--- /dev/null
++++ b/include/linux/soc/qcom/qca_dwmac.h
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * qca_dwmac.h
++ *	NSS data-plane claim API for the IPQ5018 dwmac (stmmac) driver.
++ *
++ * Counterpart of qca_edma.h on IPQ807x, shaped by a different hardware
++ * split: the EDMA claim only redirects conduit TX for one port while the
++ * host DMA keeps serving the others, but IPQ5018 has one Synopsys DMA per
++ * GMAC and the NSS firmware drives that DMA itself with its own descriptor
++ * rings. Claiming a dwmac netdev therefore parks the whole host data path
++ * of that MAC - TX queues drained, NAPI off, DMA channels stopped - before
++ * the firmware is told to take the controller over.
++ *
++ * What stays with the host: phylink (PCS/PHY management and the MAC
++ * speed/duplex programming on link changes), MDIO, and the netdev itself,
++ * which remains the interface the stack transmits on. TX entering
++ * ndo_start_xmit while claimed is redirected to the owner; link
++ * transitions are relayed through link_up/link_down after (down: before)
++ * the MAC-level reprogramming they accompany.
++ *
++ * Releasing the claim does not restart the host DMA: after the firmware
++ * owned the controller the host ring state is stale, and the one correct
++ * way back is a full reinit. Release stops the DMA whatever happened
++ * before; the claim owner is expected to bounce the interface
++ * (dev_close/dev_open under rtnl) after release; TX queues stay disabled
++ * in between so nothing touches the dead rings, and NAPI is enabled again
++ * (for the napi_disable() balance of the close that follows).
++ */
++
++#ifndef __LINUX_SOC_QCOM_QCA_DWMAC_H
++#define __LINUX_SOC_QCOM_QCA_DWMAC_H
++
++#include <linux/netdevice.h>
++#include <linux/skbuff.h>
++
++/**
++ * struct qca_dwmac_dp_owner - claimed data-plane callbacks
++ * @xmit:	takes over ndo_start_xmit for the claimed netdev. Runs in
++ *		the usual transmit contexts (softirq); must not sleep.
++ * @link_up:	called from phylink's resolve worker after the MAC has been
++ *		programmed and enabled for the new link. May sleep.
++ * @link_down:	called from phylink's resolve worker before the MAC is
++ *		disabled. May sleep.
++ *		Both run serialized against claim and release, so @ctx stays
++ *		valid for the whole call; the owner serializes them against its
++ *		own link messages.
++ * @get_stats64: optional; fills @s (zeroed by the caller) with the
++ *		traffic the owner carried since its last @final call. stmmac adds
++ *		it to the netdev stats while claimed, and folds it for good on
++ *		release with @final set, exactly once per claim. Called with BH
++ *		disabled under a stmmac spinlock, from process or softirq
++ *		context: must not sleep or call back into stmmac.
++ */
++struct qca_dwmac_dp_owner {
++	netdev_tx_t (*xmit)(struct sk_buff *skb, void *ctx);
++	void (*link_up)(void *ctx);
++	void (*link_down)(void *ctx);
++	void (*get_stats64)(void *ctx, struct rtnl_link_stats64 *s, bool final);
++};
++
++int qca_dwmac_dp_claim(struct net_device *dev,
++		       const struct qca_dwmac_dp_owner *owner, void *ctx);
++int qca_dwmac_dp_release(struct net_device *dev);
++
++/*
++ * Diagnostics for the firmware-owned data plane (dwmac1000 DMA block):
++ * qca_dwmac_dp_dma_status() reads the DMA status register,
++ * qca_dwmac_dp_rx_kick() clears the sticky RU/TU bits and writes the
++ * receive poll demand, so a DMA parked in "suspended - descriptor
++ * unavailable" re-reads its ring. The ring belongs to the firmware; the
++ * kick only helps once it has refilled it, and is harmless otherwise.
++ * Both return the DMA status register after the operation.
++ */
++u32 qca_dwmac_dp_dma_status(struct net_device *dev);
++u32 qca_dwmac_dp_rx_kick(struct net_device *dev);
++
++/*
++ * Descriptor rings (dwmac1000 DMA). The firmware points the DMA at its own
++ * rings on its first open after boot only, and a later open does not
++ * rewind its ring indices; a host close/open in between resets the DMA
++ * onto the host rings. With the claim held, the owner:
++ *  - qca_dwmac_dp_dma_stop() + qca_dwmac_dp_rings_get() before release:
++ *    the current descriptors are where the firmware resumes;
++ *  - qca_dwmac_dp_mac_set(false) + qca_dwmac_dp_rings_set(resume points)
++ *    before the firmware open: a start loads the current descriptors from
++ *    the list addresses;
++ *  - qca_dwmac_dp_rings_wrap(ring bases) + qca_dwmac_dp_mac_set(true)
++ *    after it: the running DMA reads the list addresses at the ring end.
++ * All but _get() fail with -EPERM without a claim; _stop() and _set()
++ * with -EBUSY if the DMA does not stop, _wrap() if it has not started.
++ */
++struct qca_dwmac_dp_rings {
++	u32 rx_base;	/* receive descriptor list address */
++	u32 tx_base;	/* transmit descriptor list address */
++	u32 rx_cur;	/* current receive descriptor */
++	u32 tx_cur;	/* current transmit descriptor */
++	u32 host_rx;	/* the host's own receive ring */
++	u32 host_tx;	/* the host's own transmit ring */
++};
++
++int qca_dwmac_dp_rings_get(struct net_device *dev,
++			   struct qca_dwmac_dp_rings *rings);
++int qca_dwmac_dp_dma_stop(struct net_device *dev);
++int qca_dwmac_dp_rings_set(struct net_device *dev, u32 rx, u32 tx);
++int qca_dwmac_dp_rings_wrap(struct net_device *dev, u32 rx, u32 tx);
++void qca_dwmac_dp_mac_set(struct net_device *dev, bool enable);
++
++/*
++ * qca_dwmac_dp_free_host_rx() hands back the host RX buffers of a claimed
++ * GMAC once the firmware runs its DMA on its own rings: the host ring holds
++ * dma_rx_size pages it will not use before the bounce rebuilds it. The
++ * host descriptors are zeroed, so a DMA pointed at them again suspends
++ * ("descriptor unavailable") instead of writing into freed pages. From
++ * then until that bounce, RX NAPI polls on the netdev return without
++ * touching the ring and release keeps the interrupt line masked. Returns
++ * -EPERM without a claim, -EBUSY while the receive list address or the
++ * current descriptor still lies in the host ring or the current buffer
++ * address in one of its buffers, -EOPNOTSUPP with XDP, AF_XDP or more
++ * than one RX queue; 0 if already done.
++ */
++int qca_dwmac_dp_free_host_rx(struct net_device *dev);
++
++#endif /* __LINUX_SOC_QCOM_QCA_DWMAC_H */
+diff --git a/include/net/dsa.h b/include/net/dsa.h
+index e0941da..5754aa2 100644
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -54,6 +54,7 @@ struct tc_action;
+ #define DSA_TAG_PROTO_RZN1_A5PSW_VALUE		26
+ #define DSA_TAG_PROTO_LAN937X_VALUE		27
+ #define DSA_TAG_PROTO_VSC73XX_8021Q_VALUE	28
++#define DSA_TAG_PROTO_RTL8365MB_8021Q_VALUE	37
+ #define DSA_TAG_PROTO_BRCM_LEGACY_FCS_VALUE	29
+ #define DSA_TAG_PROTO_MXL862_VALUE		30
+ #define DSA_TAG_PROTO_MXL862_8021Q_VALUE	31
+@@ -90,6 +91,7 @@ enum dsa_tag_protocol {
+ 	DSA_TAG_PROTO_RZN1_A5PSW	= DSA_TAG_PROTO_RZN1_A5PSW_VALUE,
+ 	DSA_TAG_PROTO_LAN937X		= DSA_TAG_PROTO_LAN937X_VALUE,
+ 	DSA_TAG_PROTO_VSC73XX_8021Q	= DSA_TAG_PROTO_VSC73XX_8021Q_VALUE,
++	DSA_TAG_PROTO_RTL8365MB_8021Q = DSA_TAG_PROTO_RTL8365MB_8021Q_VALUE,
+ 	DSA_TAG_PROTO_MXL862		= DSA_TAG_PROTO_MXL862_VALUE,
+ 	DSA_TAG_PROTO_MXL862_8021Q	= DSA_TAG_PROTO_MXL862_8021Q_VALUE,
+ 	DSA_TAG_PROTO_OOB		= DSA_TAG_PROTO_OOB_VALUE,
+@@ -405,6 +407,9 @@ struct dsa_switch {
+ 	/* Keep VLAN filtering enabled on ports not offloading any upper */
+ 	u32			needs_standalone_vlan_filtering:1;
+ 
++	/* Keep VLAN-upper RX filtering across bridge VLAN-awareness changes. */
++	u32			vlan_upper_filtering_always:1;
++
+ 	/* Pass .port_vlan_add and .port_vlan_del to drivers even for bridges
+ 	 * that have vlan_filtering=0. All drivers should ideally set this (and
+ 	 * then the option would get removed), but it is unknown whether this
+@@ -1070,6 +1075,8 @@ struct dsa_switch_ops {
+ 	int	(*port_vlan_filtering)(struct dsa_switch *ds, int port,
+ 				       bool vlan_filtering,
+ 				       struct netlink_ext_ack *extack);
++	int	(*port_vlan_protocol)(struct dsa_switch *ds, int port, u16 proto,
++				      struct netlink_ext_ack *extack);
+ 	int	(*port_vlan_add)(struct dsa_switch *ds, int port,
+ 				 const struct switchdev_obj_port_vlan *vlan,
+ 				 struct netlink_ext_ack *extack);
+diff --git a/include/net/ip6_route.h b/include/net/ip6_route.h
+index 4137bdf..7738538 100644
+--- a/include/net/ip6_route.h
++++ b/include/net/ip6_route.h
+@@ -215,6 +215,11 @@ void rt6_multipath_rebalance(struct fib6_info *f6i);
+ void rt6_uncached_list_add(struct rt6_info *rt);
+ void rt6_uncached_list_del(struct rt6_info *rt);
+ 
++/* QCA NSS ECM support - Start */
++int rt6_register_notifier(struct notifier_block *nb);
++int rt6_unregister_notifier(struct notifier_block *nb);
++/* QCA NSS ECM support - End */
++
+ static inline const struct rt6_info *skb_rt6_info(const struct sk_buff *skb)
+ {
+ 	const struct dst_entry *dst = skb_dst(skb);
+diff --git a/include/net/neighbour.h b/include/net/neighbour.h
+index c13c758..06a612c 100644
+--- a/include/net/neighbour.h
++++ b/include/net/neighbour.h
+@@ -249,6 +249,13 @@ static inline int neigh_parms_family(struct neigh_parms *p)
+ 	return p->tbl->family;
+ }
+ 
++/* QCA NSS ECM support - Start */
++struct neigh_mac_update {
++	unsigned char old_mac[ALIGN(MAX_ADDR_LEN, sizeof(unsigned long))];
++	unsigned char update_mac[ALIGN(MAX_ADDR_LEN, sizeof(unsigned long))];
++};
++/* QCA NSS ECM support - End */
++
+ #define NEIGH_PRIV_ALIGN	sizeof(long long)
+ #define NEIGH_ENTRY_SIZE(size)	ALIGN((size), NEIGH_PRIV_ALIGN)
+ 
+@@ -400,6 +407,11 @@ void __neigh_for_each_release(struct neigh_table *tbl,
+ 			      int (*cb)(struct neighbour *));
+ int neigh_xmit(int fam, struct net_device *, const void *, struct sk_buff *);
+ 
++/* QCA NSS ECM support - Start */
++extern void neigh_mac_update_register_notify(struct notifier_block *nb);
++extern void neigh_mac_update_unregister_notify(struct notifier_block *nb);
++/* QCA NSS ECM support - End */
++
+ struct neigh_seq_state {
+ 	struct seq_net_private p;
+ 	struct neigh_table *tbl;
+@@ -609,4 +621,5 @@ static inline void neigh_update_is_router(struct neighbour *neigh, u32 flags,
+ 		*notify = 1;
+ 	}
+ }
++
+ #endif
+diff --git a/include/net/netfilter/nf_conntrack_dscpremark_ext.h b/include/net/netfilter/nf_conntrack_dscpremark_ext.h
+new file mode 100644
+index 0000000..a0fe7a8
+--- /dev/null
++++ b/include/net/netfilter/nf_conntrack_dscpremark_ext.h
+@@ -0,0 +1,100 @@
++/*
++ **************************************************************************
++ * Copyright (c) 2014-2015, The Linux Foundation. All rights reserved.
++ * Copyright (c) 2023-2024, Qualcomm Innovation Center, Inc. All rights reserved.
++ * Permission to use, copy, modify, and/or distribute this software for
++ * any purpose with or without fee is hereby granted, provided that the
++ * above copyright notice and this permission notice appear in all copies.
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
++ * OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ **************************************************************************
++ */
++
++/* DSCP remark conntrack extension APIs. */
++
++#ifndef _NF_CONNTRACK_DSCPREMARK_H
++#define _NF_CONNTRACK_DSCPREMARK_H
++#include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_extend.h>
++
++/* Rule flags */
++#define NF_CT_DSCPREMARK_EXT_DSCP_RULE_VALID 0x1
++
++/* Rule validity */
++#define NF_CT_DSCPREMARK_EXT_RULE_VALID 0x1
++#define NF_CT_DSCPREMARK_EXT_RULE_NOT_VALID 0x0
++
++/* Which QoS features are set flags */
++#define NF_CT_DSCPREMARK_EXT_PRIO 0x1
++#define NF_CT_DSCPREMARK_EXT_DSCP 0x2
++#define NF_CT_DSCPREMARK_EXT_IGS_QOS 0x4
++#define NF_CT_DSCPREMARK_EXT_MARK 0x8
++#define NF_CT_DSCPREMARK_EXT_SAWF 0x10
++
++/*
++ * DSCP remark conntrack extension structure.
++ */
++struct nf_ct_dscpremark_ext {
++	__u32 flow_priority;	/* Original direction packet priority */
++	__u32 reply_priority;	/* Reply direction packet priority */
++	__u32 flow_mark;	/* Original direction packet mark */
++	__u32 reply_mark;	/* Reply direction packet mark */
++	__u32 flow_sawf_meta;	/* Original direction SAWF meta info */
++	__u32 return_sawf_meta;	/* Reply direction SAWF meta info */
++	__u16 igs_flow_qos_tag;	/* Original direction ingress packet priority */
++	__u16 igs_reply_qos_tag;	/* Reply direction ingress packet priority */
++	__u8 flow_dscp;		/* IP DSCP value for original direction */
++	__u8 reply_dscp;	/* IP DSCP value for reply direction */
++	__u8 flow_int_pri;	/* Original direction packet int_pri */
++	__u8 reply_int_pri;	/* Reply direction packet int_pri */
++	__u16 rule_flags;	/* Rule Validity flags */
++	__u16 flow_set_flags;	/* Original direction set flags */
++	__u16 return_set_flags;	/* Reply direction set flags */
++};
++
++/*
++ * nf_ct_dscpremark_ext_find()
++ *	Finds the extension data of the conntrack entry if it exists.
++ */
++static inline struct nf_ct_dscpremark_ext *
++nf_ct_dscpremark_ext_find(const struct nf_conn *ct)
++{
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	return nf_ct_ext_find(ct, NF_CT_EXT_DSCPREMARK);
++#else
++	return NULL;
++#endif
++}
++
++/*
++ * nf_ct_dscpremark_ext_add()
++ *	Adds the extension data to the conntrack entry.
++ */
++static inline
++struct nf_ct_dscpremark_ext *nf_ct_dscpremark_ext_add(struct nf_conn *ct,
++						      gfp_t gfp)
++{
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	struct nf_ct_dscpremark_ext *ncde;
++
++	ncde = nf_ct_ext_add(ct, NF_CT_EXT_DSCPREMARK, gfp);
++	if (!ncde)
++		return NULL;
++
++	return ncde;
++#else
++	return NULL;
++#endif
++};
++
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++extern int nf_conntrack_dscpremark_ext_set_dscp_rule_valid(struct nf_conn *ct);
++extern int nf_conntrack_dscpremark_ext_get_dscp_rule_validity(struct nf_conn *ct);
++#endif /* CONFIG_NF_CONNTRACK_DSCPREMARK_EXT */
++
++#endif /* _NF_CONNTRACK_DSCPREMARK_H */
+diff --git a/include/net/netfilter/nf_conntrack_extend.h b/include/net/netfilter/nf_conntrack_extend.h
+index fd5c4db..b304f9c 100644
+--- a/include/net/netfilter/nf_conntrack_extend.h
++++ b/include/net/netfilter/nf_conntrack_extend.h
+@@ -31,6 +31,10 @@ enum nf_ct_ext_id {
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 	NF_CT_EXT_ACT_CT,
+ #endif
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	NF_CT_EXT_DSCPREMARK,   /* QCA NSS ECM support */
++#endif
++
+ 	NF_CT_EXT_NUM,
+ };
+ 
+diff --git a/include/net/route.h b/include/net/route.h
+index 4529017..cbd70f7 100644
+--- a/include/net/route.h
++++ b/include/net/route.h
+@@ -264,6 +264,11 @@ struct rtable *rt_dst_alloc(struct net_device *dev,
+ 			    unsigned int flags, u16 type, bool noxfrm);
+ struct rtable *rt_dst_clone(struct net_device *dev, struct rtable *rt);
+ 
++/* QCA NSS ECM support - Start */
++int ip_rt_register_notifier(struct notifier_block *nb);
++int ip_rt_unregister_notifier(struct notifier_block *nb);
++/* QCA NSS ECM support - End */
++
+ struct in_ifaddr;
+ void fib_add_ifaddr(struct in_ifaddr *);
+ void fib_del_ifaddr(struct in_ifaddr *, struct in_ifaddr *);
+diff --git a/include/net/sch_generic.h b/include/net/sch_generic.h
+index 97c1b28..7450f31 100644
+--- a/include/net/sch_generic.h
++++ b/include/net/sch_generic.h
+@@ -95,6 +95,7 @@ struct Qdisc {
+ #define TCQ_F_INVISIBLE		0x80 /* invisible by default in dump */
+ #define TCQ_F_NOLOCK		0x100 /* qdisc does not require locking */
+ #define TCQ_F_OFFLOADED		0x200 /* qdisc is offloaded to HW */
++#define TCQ_F_NSS		0x1000 /* NSS qdisc flag. */
+ 	u32			limit;
+ 	const struct Qdisc_ops	*ops;
+ 	struct qdisc_size_table	__rcu *stab;
+diff --git a/include/uapi/linux/in.h b/include/uapi/linux/in.h
+index ced0fc3..ea1b5d9 100644
+--- a/include/uapi/linux/in.h
++++ b/include/uapi/linux/in.h
+@@ -63,6 +63,8 @@ enum {
+ #define IPPROTO_MTP		IPPROTO_MTP
+   IPPROTO_BEETPH = 94,		/* IP option pseudo header for BEET	*/
+ #define IPPROTO_BEETPH		IPPROTO_BEETPH
++  IPPROTO_ETHERIP = 97,		/* ETHERIP protocol number		*/
++#define IPPROTO_ETHERIP		IPPROTO_ETHERIP
+   IPPROTO_ENCAP = 98,		/* Encapsulation Header			*/
+ #define IPPROTO_ENCAP		IPPROTO_ENCAP
+   IPPROTO_PIM = 103,		/* Protocol Independent Multicast	*/
+diff --git a/include/uapi/linux/pkt_cls.h b/include/uapi/linux/pkt_cls.h
+index 28d94b1..a033ecc 100644
+--- a/include/uapi/linux/pkt_cls.h
++++ b/include/uapi/linux/pkt_cls.h
+@@ -139,6 +139,7 @@ enum tca_id {
+ 	TCA_ID_MPLS,
+ 	TCA_ID_CT,
+ 	TCA_ID_GATE,
++	TCA_ID_MIRRED_NSS, /* QCA NSS Qdisc IGS Support */
+ 	/* other actions go here */
+ 	__TCA_ID_MAX = 255
+ };
+diff --git a/include/uapi/linux/pkt_sched.h b/include/uapi/linux/pkt_sched.h
+index 66e8072..2f28442 100644
+--- a/include/uapi/linux/pkt_sched.h
++++ b/include/uapi/linux/pkt_sched.h
+@@ -1280,4 +1280,248 @@ struct tc_dualpi2_xstats {
+ 	__u32 memory_limit;	/* Memory limit of both queues */
+ };
+ 
++/* QCA NSS Clients Support - Start */
++enum {
++	TCA_NSS_ACCEL_MODE_NSS_FW,
++	TCA_NSS_ACCEL_MODE_PPE,
++	TCA_NSS_ACCEL_MODE_MAX
++};
++
++/* NSSFIFO section */
++
++enum {
++	TCA_NSSFIFO_UNSPEC,
++	TCA_NSSFIFO_PARMS,
++	__TCA_NSSFIFO_MAX
++};
++
++#define TCA_NSSFIFO_MAX	(__TCA_NSSFIFO_MAX - 1)
++
++struct tc_nssfifo_qopt {
++	__u32	limit;		/* Queue length: bytes for bfifo, packets for pfifo */
++	__u8	set_default;	/* Sets qdisc to be the default qdisc for enqueue */
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSWRED section */
++
++enum {
++	TCA_NSSWRED_UNSPEC,
++	TCA_NSSWRED_PARMS,
++	__TCA_NSSWRED_MAX
++};
++
++#define TCA_NSSWRED_MAX (__TCA_NSSWRED_MAX - 1)
++#define NSSWRED_CLASS_MAX 6
++struct tc_red_alg_parameter {
++	__u32	min;	/* qlen_avg < min: pkts are all enqueued */
++	__u32	max;	/* qlen_avg > max: pkts are all dropped */
++	__u32	probability;/* Drop probability at qlen_avg = max */
++	__u32	exp_weight_factor;/* exp_weight_factor for calculate qlen_avg */
++};
++
++struct tc_nsswred_traffic_class {
++	__u32 limit;			/* Queue length */
++	__u32 weight_mode_value;	/* Weight mode value */
++	struct tc_red_alg_parameter rap;/* Parameters for RED alg */
++};
++
++/*
++ * Weight modes for WRED
++ */
++enum tc_nsswred_weight_modes {
++	TC_NSSWRED_WEIGHT_MODE_DSCP = 0,/* Weight mode is DSCP */
++	TC_NSSWRED_WEIGHT_MODES,	/* Must be last */
++};
++
++struct tc_nsswred_qopt {
++	__u32	limit;			/* Queue length */
++	enum tc_nsswred_weight_modes weight_mode;
++					/* Weight mode */
++	__u32	traffic_classes;	/* How many traffic classes: DPs */
++	__u32	def_traffic_class;	/* Default traffic if no match: def_DP */
++	__u32	traffic_id;		/* The traffic id to be configured: DP */
++	__u32	weight_mode_value;	/* Weight mode value */
++	struct tc_red_alg_parameter rap;/* RED algorithm parameters */
++	struct tc_nsswred_traffic_class tntc[NSSWRED_CLASS_MAX];
++					/* Traffic settings for dumpping */
++	__u8	ecn;			/* Setting ECN bit or dropping */
++	__u8	set_default;		/* Sets qdisc to be the default for enqueue */
++	__u8	accel_mode;		/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSCODEL section */
++
++enum {
++	TCA_NSSCODEL_UNSPEC,
++	TCA_NSSCODEL_PARMS,
++	__TCA_NSSCODEL_MAX
++};
++
++#define TCA_NSSCODEL_MAX	(__TCA_NSSCODEL_MAX - 1)
++
++struct tc_nsscodel_qopt {
++	__u32	target;		/* Acceptable queueing delay */
++	__u32	limit;		/* Max number of packets that can be held in the queue */
++	__u32	interval;	/* Monitoring interval */
++	__u32	flows;		/* Number of flow buckets */
++	__u32	quantum;	/* Weight (in bytes) used for DRR of flow buckets */
++	__u8	ecn;		/* 0 - disable ECN, 1 - enable ECN */
++	__u8	set_default;	/* Sets qdisc to be the default qdisc for enqueue */
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++struct tc_nsscodel_xstats {
++	__u32 peak_queue_delay;	/* Peak delay experienced by a dequeued packet */
++	__u32 peak_drop_delay;	/* Peak delay experienced by a dropped packet */
++};
++
++/* NSSFQ_CODEL section */
++
++struct tc_nssfq_codel_xstats {
++	__u32 new_flow_count;	/* Total number of new flows seen */
++	__u32 new_flows_len;	/* Current number of new flows */
++	__u32 old_flows_len;	/* Current number of old flows */
++	__u32 ecn_mark;		/* Number of packets marked with ECN */
++	__u32 drop_overlimit;	/* Number of packets dropped due to overlimit */
++	__u32 maxpacket;	/* The largest packet seen so far in the queue */
++};
++
++/* NSSTBL section */
++
++enum {
++	TCA_NSSTBL_UNSPEC,
++	TCA_NSSTBL_PARMS,
++	__TCA_NSSTBL_MAX
++};
++
++#define TCA_NSSTBL_MAX	(__TCA_NSSTBL_MAX - 1)
++
++struct tc_nsstbl_qopt {
++	__u32	burst;		/* Maximum burst size */
++	__u32	rate;		/* Limiting rate of TBF */
++	__u32	peakrate;	/* Maximum rate at which TBF is allowed to send */
++	__u32	mtu;		/* Max size of packet, or minumim burst size */
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSPRIO section */
++
++#define TCA_NSSPRIO_MAX_BANDS 256
++
++enum {
++	TCA_NSSPRIO_UNSPEC,
++	TCA_NSSPRIO_PARMS,
++	__TCA_NSSPRIO_MAX
++};
++
++#define TCA_NSSPRIO_MAX	(__TCA_NSSPRIO_MAX - 1)
++
++struct tc_nssprio_qopt {
++	__u32	bands;		/* Number of bands */
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSBF section */
++
++enum {
++	TCA_NSSBF_UNSPEC,
++	TCA_NSSBF_CLASS_PARMS,
++	TCA_NSSBF_QDISC_PARMS,
++	__TCA_NSSBF_MAX
++};
++
++#define TCA_NSSBF_MAX	(__TCA_NSSBF_MAX - 1)
++
++struct tc_nssbf_class_qopt {
++	__u32	burst;		/* Maximum burst size */
++	__u32	rate;		/* Allowed bandwidth for this class */
++	__u32	mtu;		/* MTU of the associated interface */
++	__u32	quantum;	/* Quantum allocation for DRR */
++};
++
++struct tc_nssbf_qopt {
++	__u16	defcls;		/* Default class value */
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSWRR section */
++
++enum {
++	TCA_NSSWRR_UNSPEC,
++	TCA_NSSWRR_CLASS_PARMS,
++	TCA_NSSWRR_QDISC_PARMS,
++	__TCA_NSSWRR_MAX
++};
++
++#define TCA_NSSWRR_MAX	(__TCA_NSSWRR_MAX - 1)
++
++struct tc_nsswrr_class_qopt {
++	__u32	quantum;	/* Weight associated to this class */
++};
++
++struct tc_nsswrr_qopt {
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSWFQ section */
++
++enum {
++	TCA_NSSWFQ_UNSPEC,
++	TCA_NSSWFQ_CLASS_PARMS,
++	TCA_NSSWFQ_QDISC_PARMS,
++	__TCA_NSSWFQ_MAX
++};
++
++#define TCA_NSSWFQ_MAX	(__TCA_NSSWFQ_MAX - 1)
++
++struct tc_nsswfq_class_qopt {
++	__u32	quantum;	/* Weight associated to this class */
++};
++
++struct tc_nsswfq_qopt {
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSHTB section */
++
++enum {
++	TCA_NSSHTB_UNSPEC,
++	TCA_NSSHTB_CLASS_PARMS,
++	TCA_NSSHTB_QDISC_PARMS,
++	__TCA_NSSHTB_MAX
++};
++
++#define TCA_NSSHTB_MAX	(__TCA_NSSHTB_MAX - 1)
++
++struct tc_nsshtb_class_qopt {
++	__u32	burst;		/* Allowed burst size */
++	__u32	rate;		/* Allowed bandwidth for this class */
++	__u32	cburst;		/* Maximum burst size */
++	__u32	crate;		/* Maximum bandwidth for this class */
++	__u32	quantum;	/* Quantum allocation for DRR */
++	__u32	priority;	/* Priority value associated with this class */
++	__u32	overhead;	/* Overhead in bytes per packet */
++};
++
++struct tc_nsshtb_qopt {
++	__u32	r2q;		/* Rate to quantum ratio */
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++
++/* NSSBLACKHOLE section */
++
++enum {
++	TCA_NSSBLACKHOLE_UNSPEC,
++	TCA_NSSBLACKHOLE_PARMS,
++	__TCA_NSSBLACKHOLE_MAX
++};
++
++#define TCA_NSSBLACKHOLE_MAX	(__TCA_NSSBLACKHOLE_MAX - 1)
++
++struct tc_nssblackhole_qopt {
++	__u8	set_default;	/* Sets qdisc to be the default qdisc for enqueue */
++	__u8	accel_mode;	/* Dictates which data plane offloads the qdisc */
++};
++/* QCA NSS Clients Support - End */
+ #endif
+diff --git a/net/8021q/vlan_core.c b/net/8021q/vlan_core.c
+index 9404dd5..276a315 100644
+--- a/net/8021q/vlan_core.c
++++ b/net/8021q/vlan_core.c
+@@ -72,6 +72,28 @@ bool vlan_do_receive(struct sk_buff **skbp)
+ 	return true;
+ }
+ 
++/* QCA NSS ECM support - Start */
++/* Update the VLAN device with statistics from network offload engines */
++void __vlan_dev_update_accel_stats(struct net_device *dev,
++				   struct rtnl_link_stats64 *nlstats)
++{
++	struct vlan_pcpu_stats *stats;
++
++	if (!is_vlan_dev(dev))
++		return;
++
++	stats = this_cpu_ptr(vlan_dev_priv(dev)->vlan_pcpu_stats);
++
++	u64_stats_update_begin(&stats->syncp);
++	u64_stats_add(&stats->rx_packets, nlstats->rx_packets);
++	u64_stats_add(&stats->rx_bytes, nlstats->rx_bytes);
++	u64_stats_add(&stats->tx_packets, nlstats->tx_packets);
++	u64_stats_add(&stats->tx_bytes, nlstats->tx_bytes);
++	u64_stats_update_end(&stats->syncp);
++}
++EXPORT_SYMBOL(__vlan_dev_update_accel_stats);
++/* QCA NSS ECM support - End */
++
+ /* Must be invoked with rcu_read_lock. */
+ struct net_device *__vlan_find_dev_deep_rcu(struct net_device *dev,
+ 					__be16 vlan_proto, u16 vlan_id)
+@@ -110,6 +132,15 @@ struct net_device *vlan_dev_real_dev(const struct net_device *dev)
+ }
+ EXPORT_SYMBOL(vlan_dev_real_dev);
+ 
++/* QCA NSS ECM support - Start */
++/* Caller is responsible to hold the reference of the returned device */
++struct net_device *vlan_dev_next_dev(const struct net_device *dev)
++{
++	return vlan_dev_priv(dev)->real_dev;
++}
++EXPORT_SYMBOL(vlan_dev_next_dev);
++/* QCA NSS ECM support - End */
++
+ u16 vlan_dev_vlan_id(const struct net_device *dev)
+ {
+ 	return vlan_dev_priv(dev)->vlan_id;
+diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
+index fe85c8f..1ba88a0 100644
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -33,6 +33,20 @@ static const struct rhashtable_params br_fdb_rht_params = {
+ 
+ static struct kmem_cache *br_fdb_cache __read_mostly;
+ 
++ATOMIC_NOTIFIER_HEAD(br_fdb_notifier_list);
++
++void br_fdb_register_notify(struct notifier_block *nb)
++{
++	atomic_notifier_chain_register(&br_fdb_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_register_notify);
++
++void br_fdb_unregister_notify(struct notifier_block *nb)
++{
++	atomic_notifier_chain_unregister(&br_fdb_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_unregister_notify);
++
+ int __init br_fdb_init(void)
+ {
+ 	br_fdb_cache = KMEM_CACHE(net_bridge_fdb_entry, SLAB_HWCACHE_ALIGN);
+@@ -185,6 +199,28 @@ static void fdb_notify(struct net_bridge *br,
+ 	if (swdev_notify)
+ 		br_switchdev_fdb_notify(br, fdb, type);
+ 
++	/* QCA NSS ECM support - Start */
++	if (fdb->dst) {
++		int event;
++		struct br_fdb_event fdb_event;
++
++		memset(&fdb_event, 0, sizeof(fdb_event)); /* QCA NSS bridge-mgr support */
++
++		if (type == RTM_NEWNEIGH)
++			event = BR_FDB_EVENT_ADD;
++		else
++			event = BR_FDB_EVENT_DEL;
++
++		fdb_event.dev = fdb->dst->dev;
++		fdb_event.br = br; /* QCA NSS bridge-mgr support */
++		ether_addr_copy(fdb_event.addr, fdb->key.addr.addr);
++		fdb_event.is_local = test_bit(BR_FDB_LOCAL, &fdb->flags);
++		atomic_notifier_call_chain(&br_fdb_notifier_list,
++					   event,
++					   (void *)&fdb_event);
++	}
++	/* QCA NSS ECM support - End */
++
+ 	skb = nlmsg_new(fdb_nlmsg_size(), GFP_ATOMIC);
+ 	if (skb == NULL)
+ 		goto errout;
+@@ -541,6 +577,22 @@ out:
+ 	spin_unlock_bh(&br->hash_lock);
+ }
+ 
++/* QCA NSS ECM support - Start */
++ATOMIC_NOTIFIER_HEAD(br_fdb_update_notifier_list);
++
++void br_fdb_update_register_notify(struct notifier_block *nb)
++{
++	atomic_notifier_chain_register(&br_fdb_update_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_update_register_notify);
++
++void br_fdb_update_unregister_notify(struct notifier_block *nb)
++{
++	atomic_notifier_chain_unregister(&br_fdb_update_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_update_unregister_notify);
++/* QCA NSS ECM support - End */
++
+ void br_fdb_cleanup(struct work_struct *work)
+ {
+ 	struct net_bridge *br = container_of(work, struct net_bridge,
+@@ -549,6 +601,7 @@ void br_fdb_cleanup(struct work_struct *work)
+ 	unsigned long delay = hold_time(br);
+ 	unsigned long work_delay = delay;
+ 	unsigned long now = jiffies;
++	struct br_fdb_event fdb_event; /* QCA NSS bridge-mgr support */
+ 
+ 	/* this part is tricky, in order to avoid blocking learning and
+ 	 * consequently forwarding, we rely on rcu to delete objects with
+@@ -575,8 +628,16 @@ void br_fdb_cleanup(struct work_struct *work)
+ 			work_delay = min(work_delay, this_timer - now);
+ 		} else {
+ 			spin_lock_bh(&br->hash_lock);
+-			if (!hlist_unhashed(&f->fdb_node))
++			if (!hlist_unhashed(&f->fdb_node)) {
++				memset(&fdb_event, 0, sizeof(fdb_event));
++				ether_addr_copy(fdb_event.addr, f->key.addr.addr);
+ 				fdb_delete(br, f, true);
++				/* QCA NSS ECM support - Start */
++				atomic_notifier_call_chain(
++					&br_fdb_update_notifier_list, 0,
++					(void *)&fdb_event);
++				/* QCA NSS ECM support - End */
++			}
+ 			spin_unlock_bh(&br->hash_lock);
+ 		}
+ 	}
+@@ -999,10 +1060,21 @@ static bool __fdb_mark_active(struct net_bridge_fdb_entry *fdb)
+ 		  test_and_clear_bit(BR_FDB_NOTIFY_INACTIVE, &fdb->flags));
+ }
+ 
++/* QCA NSS bridge-mgr support - Start */
++/* Get the bridge device */
++struct net_device *br_fdb_bridge_dev_get_and_hold(struct net_bridge *br)
++{
++	dev_hold(br->dev);
++	return br->dev;
++}
++EXPORT_SYMBOL_GPL(br_fdb_bridge_dev_get_and_hold);
++/* QCA NSS bridge-mgr support - End */
++
+ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 		   const unsigned char *addr, u16 vid, unsigned long flags)
+ {
+ 	struct net_bridge_fdb_entry *fdb;
++	struct br_fdb_event fdb_event; /* QCA NSS bridge-mgr support */
+ 
+ 	/* some users want to always flood. */
+ 	if (hold_time(br) == 0)
+@@ -1028,6 +1100,12 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 			if (unlikely(source != READ_ONCE(fdb->dst) &&
+ 				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
+ 				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
++				/* QCA NSS bridge-mgr support - Start */
++				ether_addr_copy(fdb_event.addr, addr);
++				fdb_event.br = br;
++				fdb_event.orig_dev = fdb->dst->dev;
++				fdb_event.dev = source->dev;
++				/* QCA NSS bridge-mgr support - End */
+ 				WRITE_ONCE(fdb->dst, source);
+ 				fdb_modified = true;
+ 				/* Take over HW learned entry */
+@@ -1040,6 +1118,12 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 				 */
+ 				if (unlikely(test_bit(BR_FDB_LOCKED, &fdb->flags)))
+ 					clear_bit(BR_FDB_LOCKED, &fdb->flags);
++
++				/* QCA NSS ECM support - Start */
++				atomic_notifier_call_chain(
++					&br_fdb_update_notifier_list,
++					0, (void *)&fdb_event);
++				/* QCA NSS ECM support - End */
+ 			}
+ 
+ 			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags))) {
+@@ -1067,6 +1151,46 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 	}
+ }
+ 
++/* QCA NSS ECM support - Start */
++/* Update timestamp of FDB entries for bridge packets being forwarded by offload engines */
++void br_fdb_entry_refresh(struct net_device *dev, const char *addr, __u16 vid)
++{
++	struct net_bridge_fdb_entry *fdb;
++	struct net_bridge_port *p;
++
++	rcu_read_lock();
++	p = br_port_get_rcu(dev);
++	if (!p || p->state == BR_STATE_DISABLED)
++		goto out;
++
++	fdb = fdb_find_rcu(&p->br->fdb_hash_tbl, addr, vid);
++	if (likely(fdb)) {
++		fdb->updated = jiffies;
++	}
++out:
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(br_fdb_entry_refresh);
++
++/* Look up the MAC address in the device's bridge fdb table */
++struct net_bridge_fdb_entry *br_fdb_has_entry(struct net_device *dev,
++					      const char *addr, __u16 vid)
++{
++	struct net_bridge_port *p = br_port_get_rcu(dev);
++	struct net_bridge_fdb_entry *fdb;
++
++	if (!p || p->state == BR_STATE_DISABLED)
++		return NULL;
++
++	rcu_read_lock();
++	fdb = fdb_find_rcu(&p->br->fdb_hash_tbl, addr, vid);
++	rcu_read_unlock();
++
++	return fdb;
++}
++EXPORT_SYMBOL_GPL(br_fdb_has_entry);
++
++/* QCA NSS ECM support - End */
+ /* Dump information about entries, in response to GETNEIGH */
+ int br_fdb_dump(struct sk_buff *skb,
+ 		struct netlink_callback *cb,
+diff --git a/net/bridge/br_if.c b/net/bridge/br_if.c
+index 5bcd1ac..c9cd6b3 100644
+--- a/net/bridge/br_if.c
++++ b/net/bridge/br_if.c
+@@ -702,6 +702,8 @@ int br_add_if(struct net_bridge *br, struct net_device *dev,
+ 
+ 	kobject_uevent(&p->kobj, KOBJ_ADD);
+ 
++	call_netdevice_notifiers(NETDEV_BR_JOIN, dev); /* QCA NSS ECM support */
++
+ 	return 0;
+ 
+ err6:
+@@ -737,6 +739,8 @@ int br_del_if(struct net_bridge *br, struct net_device *dev)
+ 	if (!p || p->br != br)
+ 		return -EINVAL;
+ 
++	call_netdevice_notifiers(NETDEV_BR_LEAVE, dev); /* QCA NSS ECM support */
++
+ 	/* Since more than one interface can be attached to a bridge,
+ 	 * there still maybe an alternate path for netconsole to use;
+ 	 * therefore there is no reason for a NETDEV_RELEASE event.
+@@ -780,3 +784,81 @@ bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag)
+ 	return p->flags & flag;
+ }
+ EXPORT_SYMBOL_GPL(br_port_flag_is_set);
++
++/* br_port_dev_get()
++ *      Use the given addr to identify the port to which it is reachable,
++ *	returing a reference to the net device associated with that port.
++ *
++ * NOTE: Return NULL if given dev is not a bridge or the mac has no
++ * associated port.
++ */
++struct net_device *br_port_dev_get(struct net_device *dev, unsigned char *addr,
++				   struct sk_buff *skb,
++				   unsigned int cookie)
++{
++#if !IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING)
++	struct net_bridge_fdb_entry *fdbe;
++	struct net_bridge *br;
++#endif
++	struct net_device *netdev = NULL;
++	u16 __maybe_unused vid;
++
++	/* Is this a bridge? */
++	if (!(dev->priv_flags & IFF_EBRIDGE))
++		return NULL;
++
++	rcu_read_lock();
++
++#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING)
++	/* Lookup the fdb entry and get reference to the port dev.
++	 * dev_hold() is done as part of br_fdb_find_vid_by_mac()
++	 */
++	netdev = br_fdb_find_vid_by_mac(dev, addr, &vid);
++#else
++	br = netdev_priv(dev);
++	fdbe = br_fdb_find_rcu(br, addr, 0);
++	if (fdbe && fdbe->dst) {
++		netdev = fdbe->dst->dev; /* port device */
++		dev_hold(netdev);
++	}
++#endif
++
++	rcu_read_unlock();
++	return netdev;
++}
++EXPORT_SYMBOL_GPL(br_port_dev_get);
++
++/* Update bridge statistics for bridge packets processed by offload engines */
++void br_dev_update_stats(struct net_device *dev,
++			 struct rtnl_link_stats64 *nlstats)
++{
++	struct pcpu_sw_netstats *tstats;
++
++	/* Is this a bridge? */
++	if (!(dev->priv_flags & IFF_EBRIDGE))
++		return;
++
++	tstats = this_cpu_ptr(dev->tstats);
++
++	u64_stats_update_begin(&tstats->syncp);
++	u64_stats_add(&tstats->rx_packets, nlstats->rx_packets);
++	u64_stats_add(&tstats->rx_bytes, nlstats->rx_bytes);
++	u64_stats_add(&tstats->tx_packets, nlstats->tx_packets);
++	u64_stats_add(&tstats->tx_bytes, nlstats->tx_bytes);
++	u64_stats_update_end(&tstats->syncp);
++}
++EXPORT_SYMBOL_GPL(br_dev_update_stats);
++
++/* QCA NSS ECM support - Start */
++/* API to know if hairpin feature is enabled/disabled on this bridge port */
++bool br_is_hairpin_enabled(struct net_device *dev)
++{
++	struct net_bridge_port *port = br_port_get_check_rcu(dev);
++
++	if (likely(port))
++		return port->flags & BR_HAIRPIN_MODE;
++	return false;
++}
++EXPORT_SYMBOL_GPL(br_is_hairpin_enabled);
++
++/* QCA NSS ECM support - End */
+diff --git a/net/bridge/br_private.h b/net/bridge/br_private.h
+index e4c8bc8..2e4ee35 100644
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -2349,4 +2349,6 @@ void br_do_suppress_nd(struct sk_buff *skb, struct net_bridge *br,
+ 		       u16 vid, struct net_bridge_port *p, struct nd_msg *msg);
+ struct nd_msg *br_is_nd_neigh_msg(const struct sk_buff *skb, struct nd_msg *m);
+ bool br_is_neigh_suppress_enabled(const struct net_bridge_port *p, u16 vid);
++#define __br_get(__hook, __default, __args ...) \
++		(__hook ? (__hook(__args)) : (__default)) /* QCA NSS ECM support */
+ #endif
+diff --git a/net/bridge/br_vlan.c b/net/bridge/br_vlan.c
+index 76da4f5..76cb82b 100644
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -937,8 +937,179 @@ int br_vlan_get_proto(const struct net_device *dev, u16 *p_proto)
+ }
+ EXPORT_SYMBOL_GPL(br_vlan_get_proto);
+ 
++/*
++ * br_dev_is_vlan_filter_enabled()
++ * 	Caller should ensure to hold rcu_lock()
++ * 	Returns 0, when device(port or bridge device) has a valid bridge
++ * 	vlan filter configuration and returns error otherwise.
++ */
++int br_dev_is_vlan_filter_enabled(struct net_device *dev)
++{
++	struct net_bridge_port *p;
++	struct net_bridge_vlan_group *vg = NULL;
++	struct net_device *master = NULL;
++
++	if (!dev) {
++		return -ENODEV;
++	}
++
++	if (netif_is_bridge_master(dev)) {
++		/*
++		 * Its a bridge device
++		 */
++		if (!br_vlan_enabled(dev)) {
++			return -ENOENT;
++		}
++
++		vg = br_vlan_group_rcu(netdev_priv(dev));
++	} else if (dev->priv_flags & IFF_BRIDGE_PORT) {
++		/*
++		 * It's a bridge port
++		 */
++		master = netdev_master_upper_dev_get_rcu(dev);
++		if (!master) {
++			return -EINVAL;
++		}
++
++		if (!br_vlan_enabled(master)) {
++			return -ENOENT;
++		}
++
++		p = br_port_get_rcu(dev);
++		if (p)
++			vg = nbp_vlan_group_rcu(p);
++	} else {
++		/*
++		 * Neither a bridge device or port
++		 */
++		return -EINVAL;
++	}
++
++	if (vg != NULL && vg->num_vlans) {
++		return 0;
++	}
++
++	return -ENXIO;
++}
++EXPORT_SYMBOL_GPL(br_dev_is_vlan_filter_enabled);
++
++/*
++ * br_fdb_find_vid_by_mac()
++ * 	Caller ensures to ensure rcu_lock() is taken.
++ * 	Returns 0 in case of lookup was performed.
++ * 	Look up the bridge fdb table for the mac-address & find associated
++ * 	VLAN id associated with it.
++ * 	vid is non-zero for succesfull lookup, otherwise 0.
++ * 	We dev_hold() on the returned device, caller will release this hold.
++ */
++struct net_device *br_fdb_find_vid_by_mac(struct net_device *dev, u8 *mac, u16 *vid)
++{
++	struct net_bridge *br;
++	struct net_bridge_fdb_entry *f;
++	struct net_device *netdev = NULL;
++
++	if (!mac) {
++		return NULL;
++	}
++
++	if (!dev || !netif_is_bridge_master(dev)) {
++		return NULL;
++	}
++
++	br = netdev_priv(dev);
++	if (!br) {
++		return NULL;
++	}
++
++	hlist_for_each_entry_rcu(f, &br->fdb_list, fdb_node) {
++		if (ether_addr_equal(f->key.addr.addr, mac)) {
++			*vid = f->key.vlan_id;
++			if (f->dst) {
++				netdev = f->dst->dev;
++				dev_hold(netdev);
++				break;
++			}
++		}
++	}
++	return netdev;
++}
++EXPORT_SYMBOL_GPL(br_fdb_find_vid_by_mac);
++
++/*
++ * br_vlan_update_stats()
++ * 	Update bridge VLAN filter statistics.
++ */
++int br_vlan_update_stats(struct net_device *dev, u32 vid, u64 rx_bytes, u64 rx_packets, u64 tx_bytes, u64 tx_packets)
++{
++	struct net_bridge_port *p;
++	struct net_bridge_vlan *v;
++	struct pcpu_sw_netstats *stats;
++	const struct net_bridge *br;
++	struct net_bridge_vlan_group *vg;
++	struct net_device *brdev;
++
++	if (!dev) {
++		return -ENODEV;
++	}
++
++	if (!netif_is_bridge_port(dev) && !netif_is_bridge_master(dev)) {
++		return -EINVAL;
++	}
++
++	rcu_read_lock();
++
++	brdev = dev;
++	if (!netif_is_bridge_master(dev)) {
++		brdev = netdev_master_upper_dev_get_rcu(dev);
++		if (!brdev) {
++			rcu_read_unlock();
++			return -EPERM;
++		}
++	}
++
++	br = netdev_priv(brdev);
++	if (!br || !br_opt_get(br, BROPT_VLAN_STATS_ENABLED)) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++
++	p = br_port_get_rcu(dev);
++	if (p) {
++		vg = nbp_vlan_group_rcu(p);
++	} else if (netif_is_bridge_master(dev)) {
++		vg = br_vlan_group(netdev_priv(dev));
++	} else {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++
++
++	if (!vg) {
++		rcu_read_unlock();
++		return -ENXIO;
++	}
++
++	v = br_vlan_find(vg, vid);
++	if (!v || !br_vlan_should_use(v)) {
++		rcu_read_unlock();
++		return -ENOENT;
++	}
++
++	stats = this_cpu_ptr(v->stats);
++	u64_stats_update_begin(&stats->syncp);
++	u64_stats_add(&stats->rx_bytes, rx_bytes);
++	u64_stats_add(&stats->rx_packets, rx_packets);
++	u64_stats_add(&stats->tx_bytes, tx_bytes);
++	u64_stats_add(&stats->tx_packets, tx_packets);
++	u64_stats_update_end(&stats->syncp);
++
++	rcu_read_unlock();
++	return 0;
++}
++EXPORT_SYMBOL_GPL(br_vlan_update_stats);
++
+ int __br_vlan_set_proto(struct net_bridge *br, __be16 proto,
+-			struct netlink_ext_ack *extack)
++	                        struct netlink_ext_ack *extack)
+ {
+ 	struct switchdev_attr attr = {
+ 		.orig_dev = br->dev,
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 16126cd..5bb29cf 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -1868,6 +1868,7 @@ const char *netdev_cmd_to_name(enum netdev_cmd cmd)
+ 	N(PRE_CHANGEADDR) N(OFFLOAD_XSTATS_ENABLE) N(OFFLOAD_XSTATS_DISABLE)
+ 	N(OFFLOAD_XSTATS_REPORT_USED) N(OFFLOAD_XSTATS_REPORT_DELTA)
+ 	N(XDP_FEAT_CHANGE)
++	N(BR_JOIN) N(BR_LEAVE)
+ 	}
+ #undef N
+ 	return "UNKNOWN_NETDEV_EVENT";
+diff --git a/net/core/neighbour.c b/net/core/neighbour.c
+index 8628678..b03c598 100644
+--- a/net/core/neighbour.c
++++ b/net/core/neighbour.c
+@@ -1305,6 +1305,22 @@ static void neigh_update_hhs(struct neighbour *neigh)
+ 	}
+ }
+ 
++/* QCA NSS ECM support - Start */
++ATOMIC_NOTIFIER_HEAD(neigh_mac_update_notifier_list);
++
++void neigh_mac_update_register_notify(struct notifier_block *nb)
++{
++	atomic_notifier_chain_register(&neigh_mac_update_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(neigh_mac_update_register_notify);
++
++void neigh_mac_update_unregister_notify(struct notifier_block *nb)
++{
++	atomic_notifier_chain_unregister(&neigh_mac_update_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(neigh_mac_update_unregister_notify);
++/* QCA NSS ECM support - End */
++
+ /* Generic update routine.
+    -- lladdr is new lladdr or NULL, if it is not supplied.
+    -- new    is new state.
+@@ -1335,6 +1351,7 @@ static int __neigh_update(struct neighbour *neigh, const u8 *lladdr,
+ 	struct net_device *dev;
+ 	int err, notify = 0;
+ 	u8 old;
++	struct neigh_mac_update nmu; /* QCA NSS ECM support */
+ 
+ 	trace_neigh_update(neigh, lladdr, new, flags, nlmsg_pid);
+ 
+@@ -1349,6 +1366,9 @@ static int __neigh_update(struct neighbour *neigh, const u8 *lladdr,
+ 		new = old;
+ 		goto out;
+ 	}
++
++	memset(&nmu, 0, sizeof(struct neigh_mac_update)); /* QCA NSS ECM support */
++
+ 	if (!(flags & NEIGH_UPDATE_F_ADMIN) &&
+ 	    (old & (NUD_NOARP | NUD_PERMANENT)))
+ 		goto out;
+@@ -1386,6 +1406,11 @@ static int __neigh_update(struct neighbour *neigh, const u8 *lladdr,
+ 		   - compare new & old
+ 		   - if they are different, check override flag
+ 		 */
++		/* QCA NSS ECM update - Start */
++		memcpy(nmu.old_mac, neigh->ha, dev->addr_len);
++		memcpy(nmu.update_mac, lladdr, dev->addr_len);
++		/* QCA NSS ECM update - End */
++
+ 		if ((old & NUD_VALID) &&
+ 		    !memcmp(lladdr, neigh->ha, dev->addr_len))
+ 			lladdr = neigh->ha;
+@@ -1509,8 +1534,11 @@ out:
+ 		neigh_update_gc_list(neigh);
+ 	if (managed_update)
+ 		neigh_update_managed_list(neigh);
+-	if (notify)
++	if (notify) {
+ 		neigh_update_notify(neigh, nlmsg_pid);
++		atomic_notifier_call_chain(&neigh_mac_update_notifier_list, 0,
++					   (struct neigh_mac_update *)&nmu); /* QCA NSS ECM support */
++	}
+ 	trace_neigh_update_done(neigh, err);
+ 	return err;
+ }
+diff --git a/net/dsa/Kconfig b/net/dsa/Kconfig
+index f57363f..a5757e8 100644
+--- a/net/dsa/Kconfig
++++ b/net/dsa/Kconfig
+@@ -173,6 +173,14 @@ config NET_DSA_TAG_RTL8_4
+ 	  Say Y or M if you want to enable support for tagging frames for Realtek
+ 	  switches with 8 byte protocol 4 tags, such as the Realtek RTL8365MB-VC.
+ 
++config NET_DSA_TAG_RTL8365MB_8021Q
++	tristate "Tag driver for Realtek RTL8365MB switches, using VLAN"
++	help
++	  Say Y or M if you want to enable support for tagging frames for
++	  the Realtek RTL8365MB switch family using 802.1Q VLAN tags instead
++	  of the 8-byte Realtek CPU tag. The conduit then sees plain VLAN
++	  frames, which anything in front of the CPU can parse.
++
+ config NET_DSA_TAG_RZN1_A5PSW
+ 	tristate "Tag driver for Renesas RZ/N1 A5PSW switch"
+ 	help
+diff --git a/net/dsa/Makefile b/net/dsa/Makefile
+index adfe93d..5c5746c 100644
+--- a/net/dsa/Makefile
++++ b/net/dsa/Makefile
+@@ -37,6 +37,7 @@ obj-$(CONFIG_NET_DSA_TAG_OOB) += tag_oob.o
+ obj-$(CONFIG_NET_DSA_TAG_QCA) += tag_qca.o
+ obj-$(CONFIG_NET_DSA_TAG_RTL4_A) += tag_rtl4_a.o
+ obj-$(CONFIG_NET_DSA_TAG_RTL8_4) += tag_rtl8_4.o
++obj-$(CONFIG_NET_DSA_TAG_RTL8365MB_8021Q) += tag_rtl8365mb_8021q.o
+ obj-$(CONFIG_NET_DSA_TAG_RZN1_A5PSW) += tag_rzn1_a5psw.o
+ obj-$(CONFIG_NET_DSA_TAG_SJA1105) += tag_sja1105.o
+ obj-$(CONFIG_NET_DSA_TAG_TRAILER) += tag_trailer.o
+diff --git a/net/dsa/port.c b/net/dsa/port.c
+index 082573a..e56d475 100644
+--- a/net/dsa/port.c
++++ b/net/dsa/port.c
+@@ -872,6 +872,17 @@ bool dsa_port_skip_vlan_configuration(struct dsa_port *dp)
+ 	return !ds->configure_vlan_while_not_filtering && !br_vlan_enabled(br);
+ }
+ 
++int dsa_port_vlan_protocol(struct dsa_port *dp, u16 proto,
++			   struct netlink_ext_ack *extack)
++{
++	struct dsa_switch *ds = dp->ds;
++
++	if (!ds->ops->port_vlan_protocol)
++		return -EOPNOTSUPP;
++
++	return ds->ops->port_vlan_protocol(ds, dp->index, proto, extack);
++}
++
+ int dsa_port_ageing_time(struct dsa_port *dp, clock_t ageing_clock)
+ {
+ 	unsigned long ageing_jiffies = clock_t_to_jiffies(ageing_clock);
+@@ -1469,9 +1480,21 @@ int dsa_port_change_conduit(struct dsa_port *dp, struct net_device *conduit,
+ 	if (dev->flags & IFF_UP)
+ 		dsa_user_host_uc_uninstall(dev);
+ 
++	/* The port's standalone tag_8021q VLAN lives on its own CPU port, so it
++	 * has to be moved across together with the port.
++	 */
++	dsa_tag_8021q_port_pre_change_conduit(ds, dp->index);
++
+ 	err = dsa_port_assign_conduit(dp, conduit, extack, true);
+ 	if (err)
+-		goto rewind_old_addrs;
++		goto rewind_old_tag_8021q;
++
++	err = dsa_tag_8021q_port_post_change_conduit(ds, dp->index);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "Failed to migrate the standalone VLAN");
++		goto rewind_addr_inherit;
++	}
+ 
+ 	/* If the port doesn't have its own MAC address and relies on the DSA
+ 	 * conduit's one, inherit it again from the new DSA conduit.
+@@ -1527,10 +1550,15 @@ rewind_addr_inherit:
+ 	if (is_zero_ether_addr(dp->mac))
+ 		eth_hw_addr_inherit(dev, old_conduit);
+ 
++	dsa_tag_8021q_port_pre_change_conduit(ds, dp->index);
++
+ 	dsa_port_assign_conduit(dp, old_conduit, NULL, false);
+ 
+-/* Restore the objects on the old CPU port */
+-rewind_old_addrs:
++/* Put the standalone VLAN back on the old CPU port */
++rewind_old_tag_8021q:
++	dsa_tag_8021q_port_post_change_conduit(ds, dp->index);
++
++	/* Restore the objects on the old CPU port */
+ 	if (dev->flags & IFF_UP) {
+ 		tmp = dsa_user_host_uc_install(dev, dev->dev_addr);
+ 		if (tmp) {
+diff --git a/net/dsa/port.h b/net/dsa/port.h
+index 6bc3291..8b5925c 100644
+--- a/net/dsa/port.h
++++ b/net/dsa/port.h
+@@ -39,6 +39,8 @@ void dsa_port_pre_lag_leave(struct dsa_port *dp, struct net_device *lag_dev);
+ void dsa_port_lag_leave(struct dsa_port *dp, struct net_device *lag_dev);
+ int dsa_port_vlan_filtering(struct dsa_port *dp, bool vlan_filtering,
+ 			    struct netlink_ext_ack *extack);
++int dsa_port_vlan_protocol(struct dsa_port *dp, u16 proto,
++			   struct netlink_ext_ack *extack);
+ bool dsa_port_skip_vlan_configuration(struct dsa_port *dp);
+ int dsa_port_ageing_time(struct dsa_port *dp, clock_t ageing_clock);
+ int dsa_port_mst_enable(struct dsa_port *dp, bool on,
+diff --git a/net/dsa/tag.h b/net/dsa/tag.h
+index 5d80dda..e500375 100644
+--- a/net/dsa/tag.h
++++ b/net/dsa/tag.h
+@@ -227,6 +227,37 @@ dsa_find_designated_bridge_port_by_vid(struct net_device *conduit, u16 vid)
+ 	return NULL;
+ }
+ 
++/* The same for a tagger that carries the VLANs of a VLAN-aware bridge as
++ * they are, next to its own tag_8021q ones: only a port of a VLAN-aware
++ * bridge can be what the VID stands for. A VLAN-unaware bridge has VLANs in
++ * its configuration as well - the default PVID on every port - but they
++ * are not on the wire.
++ */
++static inline struct net_device *
++dsa_find_designated_vlan_aware_bridge_port_by_vid(struct net_device *conduit,
++						  u16 vid)
++{
++	struct dsa_port *cpu_dp = conduit->dsa_ptr;
++	struct dsa_switch_tree *dst = cpu_dp->dst;
++	struct bridge_vlan_info vinfo;
++	struct dsa_port *dp;
++
++	list_for_each_entry(dp, &dst->ports, list) {
++		if (dp->type != DSA_PORT_TYPE_USER || !dp->bridge ||
++		    dp->cpu_dp != cpu_dp || !dsa_port_is_vlan_filtering(dp))
++			continue;
++
++		if (dp->stp_state != BR_STATE_LEARNING &&
++		    dp->stp_state != BR_STATE_FORWARDING)
++			continue;
++
++		if (!br_vlan_get_info_rcu(dp->user, vid, &vinfo))
++			return dp->user;
++	}
++
++	return NULL;
++}
++
+ /* If the ingress port offloads the bridge, we mark the frame as autonomously
+  * forwarded by hardware, so the software bridge doesn't forward in twice, back
+  * to us, because we already did. However, if we're in fallback mode and we do
+diff --git a/net/dsa/tag_8021q.c b/net/dsa/tag_8021q.c
+index 53e03fd..ef16478 100644
+--- a/net/dsa/tag_8021q.c
++++ b/net/dsa/tag_8021q.c
+@@ -207,17 +207,30 @@ static int dsa_port_do_tag_8021q_vlan_del(struct dsa_port *dp, u16 vid)
+ 	return 0;
+ }
+ 
++/* Tag_8021q VLANs match on the targeted port, on all DSA ports, and - as host
++ * VLANs do, see dsa_port_host_vlan_match() - on the targeted port's own CPU
++ * port alone. Giving them to every CPU port instead makes the switch flood a
++ * standalone port's traffic to the other CPU ports as well: the flood domain
++ * of an unknown unicast is every CPU port, and a standalone port's far end is
++ * never in the FDB because learning is off on such a port. The copies are
++ * then dropped by the host, at the cost of a core and of the throughput the
++ * second conduit was supposed to add.
++ */
+ static bool
+ dsa_port_tag_8021q_vlan_match(struct dsa_port *dp,
+ 			      struct dsa_notifier_tag_8021q_vlan_info *info)
+ {
+-	return dsa_port_is_dsa(dp) || dsa_port_is_cpu(dp) || dp == info->dp;
++	if (dsa_port_is_cpu(dp))
++		return info->dp->type == DSA_PORT_TYPE_USER &&
++		       info->dp->cpu_dp == dp;
++
++	return dsa_port_is_dsa(dp) || dp == info->dp;
+ }
+ 
+ int dsa_switch_tag_8021q_vlan_add(struct dsa_switch *ds,
+ 				  struct dsa_notifier_tag_8021q_vlan_info *info)
+ {
+-	struct dsa_port *dp;
++	struct dsa_port *dp, *other;
+ 	int err;
+ 
+ 	/* Since we use dsa_broadcast(), there might be other switches in other
+@@ -239,11 +252,21 @@ int dsa_switch_tag_8021q_vlan_add(struct dsa_switch *ds,
+ 			err = dsa_port_do_tag_8021q_vlan_add(dp, info->vid,
+ 							     flags);
+ 			if (err)
+-				return err;
++				goto unwind;
+ 		}
+ 	}
+ 
+ 	return 0;
++
++unwind:
++	/* Undo ports whose add succeeded before a later port failed. */
++	dsa_switch_for_each_port(other, ds) {
++		if (other == dp)
++			break;
++		if (dsa_port_tag_8021q_vlan_match(other, info))
++			dsa_port_do_tag_8021q_vlan_del(other, info->vid);
++	}
++	return err;
+ }
+ 
+ int dsa_switch_tag_8021q_vlan_del(struct dsa_switch *ds,
+@@ -386,6 +409,27 @@ static void dsa_tag_8021q_port_teardown(struct dsa_switch *ds, int port)
+ 	vlan_vid_del(conduit, ctx->proto, vid);
+ }
+ 
++/* A port's standalone VLAN is programmed on its own CPU port, so it has to
++ * follow the port when the port's conduit changes. Call the first of these
++ * while dp->cpu_dp still points at the old CPU port, and the second once it
++ * points at the new one. A bridged port's VLAN needs nothing here: it is
++ * handled by the bridge leave and rejoin that dsa_port_change_conduit() does
++ * around the switch.
++ */
++void dsa_tag_8021q_port_pre_change_conduit(struct dsa_switch *ds, int port)
++{
++	if (ds->tag_8021q_ctx)
++		dsa_tag_8021q_port_teardown(ds, port);
++}
++
++int dsa_tag_8021q_port_post_change_conduit(struct dsa_switch *ds, int port)
++{
++	if (!ds->tag_8021q_ctx)
++		return 0;
++
++	return dsa_tag_8021q_port_setup(ds, port);
++}
++
+ static int dsa_tag_8021q_setup(struct dsa_switch *ds)
+ {
+ 	int err, port;
+@@ -398,11 +442,17 @@ static int dsa_tag_8021q_setup(struct dsa_switch *ds)
+ 			dev_err(ds->dev,
+ 				"Failed to setup VLAN tagging for port %d: %pe\n",
+ 				port, ERR_PTR(err));
+-			return err;
++			goto unwind;
+ 		}
+ 	}
+ 
+ 	return 0;
++
++unwind:
++	/* Tear down only the ports that were set up before the failure. */
++	while (port-- > 0)
++		dsa_tag_8021q_port_teardown(ds, port);
++	return err;
+ }
+ 
+ static void dsa_tag_8021q_teardown(struct dsa_switch *ds)
+@@ -417,6 +467,7 @@ static void dsa_tag_8021q_teardown(struct dsa_switch *ds)
+ 
+ int dsa_tag_8021q_register(struct dsa_switch *ds, __be16 proto)
+ {
++	struct dsa_tag_8021q_vlan *v, *n;
+ 	struct dsa_8021q_context *ctx;
+ 	int err;
+ 
+@@ -438,6 +489,14 @@ int dsa_tag_8021q_register(struct dsa_switch *ds, __be16 proto)
+ 	return 0;
+ 
+ err_free:
++	/* The setup unwind leaves nothing installed, but a failed delete can
++	 * leave a reference behind. Free it with the context.
++	 */
++	list_for_each_entry_safe(v, n, &ctx->vlans, list) {
++		list_del(&v->list);
++		kfree(v);
++	}
++	ds->tag_8021q_ctx = NULL;
+ 	kfree(ctx);
+ 	return err;
+ }
+diff --git a/net/dsa/tag_8021q.h b/net/dsa/tag_8021q.h
+index 27b8906..348306e 100644
+--- a/net/dsa/tag_8021q.h
++++ b/net/dsa/tag_8021q.h
+@@ -25,4 +25,7 @@ int dsa_switch_tag_8021q_vlan_add(struct dsa_switch *ds,
+ int dsa_switch_tag_8021q_vlan_del(struct dsa_switch *ds,
+ 				  struct dsa_notifier_tag_8021q_vlan_info *info);
+ 
++void dsa_tag_8021q_port_pre_change_conduit(struct dsa_switch *ds, int port);
++int dsa_tag_8021q_port_post_change_conduit(struct dsa_switch *ds, int port);
++
+ #endif
+diff --git a/net/dsa/tag_rtl8365mb_8021q.c b/net/dsa/tag_rtl8365mb_8021q.c
+new file mode 100644
+index 0000000..dc5285f
+--- /dev/null
++++ b/net/dsa/tag_rtl8365mb_8021q.c
+@@ -0,0 +1,191 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Copyright (C) 2026 Stanislaw Pal <kuncy7@gmail.com>
++ *
++ * 802.1Q VLAN-based tag driver for the Realtek RTL8365MB switch family,
++ * built on the tag_8021q framework: the source port travels in a VLAN tag
++ * the switch itself inserts, instead of the 8-byte Realtek CPU tag that
++ * only the switch and tag_rtl8_4 understand. That keeps the conduit's
++ * frames plain 802.1Q, which any MAC - and any hardware in front of it -
++ * parses. Same wire format as tag_rtl8365mb_8021q; the switch side differs.
++ */
++#include <linux/dsa/8021q.h>
++#include <linux/if_vlan.h>
++#include <net/dsa.h>
++
++#include "tag.h"
++#include "tag_8021q.h"
++
++#define RTL8365MB_8021Q_NAME "rtl8365mb-8021q"
++
++/* @dev's own 802.1Q upper with this VID, if any. Not the deep lookup:
++ * from a port without VLAN state of its own that climbs to the bridge
++ * and answers with the bridge's L3 VLAN interface.
++ */
++static struct net_device *rtl8365mb_8021q_vlan_upper_of(struct net_device *dev,
++						 __be16 proto, u16 vid)
++{
++	struct net_device *upper;
++	struct list_head *iter;
++
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		if (is_vlan_dev(upper) && vlan_dev_vlan_proto(upper) == proto &&
++		    vlan_dev_vlan_id(upper) == vid)
++			return upper;
++	}
++
++	return NULL;
++}
++
++/* Did an 802.1Q upper of this port tag the frame? The tag is hwaccel
++ * metadata, or - a user port offers no VLAN TX offload, so
++ * validate_xmit_vlan() pushes it in - already in the frame. A frame the
++ * bridge forwards (offload_fwd_mark) stays in the bridge's VLAN whatever
++ * it carries inside.
++ */
++static bool rtl8365mb_8021q_upper_tagged(struct sk_buff *skb, struct net_device *netdev)
++{
++	u16 tci;
++
++	if (skb_vlan_tag_present(skb))
++		return !vid_is_dsa_8021q(skb_vlan_tag_get_id(skb));
++
++	if (skb->offload_fwd_mark || skb->protocol != htons(ETH_P_8021Q) ||
++	    __vlan_get_tag(skb, &tci))
++		return false;
++
++	tci &= VLAN_VID_MASK;
++	return !vid_is_dsa_8021q(tci) &&
++	       rtl8365mb_8021q_vlan_upper_of(netdev, htons(ETH_P_8021Q), tci);
++}
++
++static struct sk_buff *rtl8365mb_8021q_xmit(struct sk_buff *skb,
++				      struct net_device *netdev)
++{
++	struct dsa_port *dp = dsa_user_to_port(netdev);
++	u16 queue_mapping = skb_get_queue_mapping(skb);
++	u16 tx_vid = dsa_tag_8021q_standalone_vid(dp);
++	u8 pcp;
++
++	if (skb->offload_fwd_mark) {
++		/* dsa_port_bridge_destroy() clears dp->bridge while frames
++		 * are still on their way here, so look at it once.
++		 */
++		const struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
++
++		/* The frame was marked for a bridge the port is not in: the
++		 * bridge queued it and the port left before it got here, or
++		 * it came in on a port that was leaving its bridge and was
++		 * routed to this one. There is no bridge VLAN to send it
++		 * in; dsa_user_xmit() frees what we do not return.
++		 */
++		if (unlikely(!bridge))
++			return NULL;
++
++		/* A VLAN-aware bridge carries its own VID; the switch
++		 * forwards on that one.
++		 */
++		if (br_vlan_enabled(bridge->dev))
++			return skb;
++
++		tx_vid = dsa_tag_8021q_bridge_vid(bridge->num);
++	}
++
++	/* An 802.1Q upper of the port (wan.35 for a PPPoE ISP, wan.99 next
++	 * to the port's place in a VLAN-unaware bridge) already tagged the
++	 * frame. The switch carries that VLAN as it is - the port and the
++	 * CPU port are tagged members of it (see rtl8365mb_port_vlan_add) -
++	 * so send the frame with that tag alone instead of stacking the
++	 * port's standalone tag_8021q VID in front of it: a bridged port is
++	 * no longer a member of that VID and the switch would drop it.
++	 */
++	if (rtl8365mb_8021q_upper_tagged(skb, netdev))
++		return skb;
++
++	pcp = netdev_txq_to_tc(netdev, queue_mapping);
++
++	return dsa_8021q_xmit(skb, netdev, ETH_P_8021Q,
++			      ((pcp << VLAN_PRIO_SHIFT) | tx_vid));
++}
++
++/* The user port that owns an 802.1Q upper with this VID, for a frame the
++ * switch delivered in a VLAN that is not a tag_8021q one. Such a VLAN is
++ * only ever installed for one port (rtl8365mb_port_vlan_add refuses a second),
++ * so the first match is the only match.
++ */
++static struct net_device *rtl8365mb_8021q_find_vlan_upper(struct net_device *conduit,
++						    __be16 proto, u16 vid)
++{
++	struct dsa_port *cpu_dp = conduit->dsa_ptr;
++	struct dsa_port *dp;
++
++	dsa_tree_for_each_user_port(dp, cpu_dp->dst) {
++		if (dp->cpu_dp != cpu_dp)
++			continue;
++		if (rtl8365mb_8021q_vlan_upper_of(dp->user, proto, vid))
++			return dp->user;
++	}
++
++	return NULL;
++}
++
++static struct sk_buff *rtl8365mb_8021q_rcv(struct sk_buff *skb,
++				     struct net_device *netdev)
++{
++	int src_port = -1, switch_id = -1, vbid = -1, vid = -1;
++
++	/* The conduit is promiscuous for the sake of the tag_8021q VIDs,
++	 * and a promiscuous MAC passes MAC control frames up as well. The
++	 * switch sends PAUSE at the CPU port whenever a slow user port
++	 * cannot drain what the CPU pushes; they carry no VLAN tag and
++	 * nothing above wants them.
++	 */
++	if (unlikely(eth_hdr(skb)->h_proto == htons(ETH_P_PAUSE)))
++		return NULL;
++
++	dsa_8021q_rcv(skb, &src_port, &switch_id, &vbid, &vid);
++
++	/* A VLAN of an 802.1Q upper: dsa_8021q_rcv left its tag on the skb
++	 * as hwaccel metadata, so once the frame reaches the user port the
++	 * kernel's VLAN demux hands it to the upper; we only pick the port.
++	 */
++	if (vid >= 0 && !vid_is_dsa_8021q(vid) && skb_vlan_tag_present(skb)) {
++		/* An 802.1Q upper of a port, or a VLAN of a VLAN-aware
++		 * bridge: handed to a port of that bridge which is in the
++		 * VLAN, which of them the frame came from is not known
++		 * (imprecise RX, as for a VLAN-unaware bridge), and the
++		 * bridge does its own VLAN handling on the tag.
++		 */
++		skb->dev = rtl8365mb_8021q_find_vlan_upper(netdev, skb->vlan_proto, vid);
++		if (!skb->dev)
++			skb->dev = dsa_find_designated_vlan_aware_bridge_port_by_vid(netdev,
++										      vid);
++	} else
++		skb->dev = dsa_tag_8021q_find_user(netdev, src_port, switch_id,
++						   vid, vbid);
++	if (!skb->dev) {
++		net_warn_ratelimited("%s: dropped frame from %pM proto 0x%04x: src_port=%d switch_id=%d vid=%d vbid=%d\n",
++				     netdev->name, eth_hdr(skb)->h_source,
++				     ntohs(eth_hdr(skb)->h_proto), src_port,
++				     switch_id, vid, vbid);
++		return NULL;
++	}
++
++	dsa_default_offload_fwd_mark(skb);
++
++	return skb;
++}
++
++static const struct dsa_device_ops rtl8365mb_8021q_netdev_ops = {
++	.name			= RTL8365MB_8021Q_NAME,
++	.proto			= DSA_TAG_PROTO_RTL8365MB_8021Q,
++	.xmit			= rtl8365mb_8021q_xmit,
++	.rcv			= rtl8365mb_8021q_rcv,
++	.needed_headroom	= VLAN_HLEN,
++	.promisc_on_conduit	= true,
++};
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("DSA tag driver for Realtek RTL8365MB switches, using VLAN");
++MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_RTL8365MB_8021Q, RTL8365MB_8021Q_NAME);
++
++module_dsa_tag_driver(rtl8365mb_8021q_netdev_ops);
+diff --git a/net/dsa/user.c b/net/dsa/user.c
+index f59d66f..47f3fb9 100644
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -612,6 +612,20 @@ static int dsa_user_port_attr_set(struct net_device *dev, const void *ctx,
+ 		ret = dsa_port_vlan_filtering(dp, attr->u.vlan_filtering,
+ 					      extack);
+ 		break;
++	case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
++		if (!dsa_port_offloads_bridge_dev(dp, attr->orig_dev))
++			return -EOPNOTSUPP;
++		if (dp->ds->vlan_upper_filtering_always) {
++			if (attr->u.vlan_protocol != ETH_P_8021Q) {
++				NL_SET_ERR_MSG_MOD(extack, "VLAN tagger requires an 802.1Q bridge");
++				return -EINVAL;
++			}
++			ret = 0;
++			break;
++		}
++
++		ret = dsa_port_vlan_protocol(dp, attr->u.vlan_protocol, extack);
++		break;
+ 	case SWITCHDEV_ATTR_ID_BRIDGE_AGEING_TIME:
+ 		if (!dsa_port_offloads_bridge_dev(dp, attr->orig_dev))
+ 			return -EOPNOTSUPP;
+@@ -1817,6 +1831,9 @@ static int dsa_user_vlan_rx_add_vid(struct net_device *dev, __be16 proto,
+ 		if (extack._msg)
+ 			netdev_err(dev, "CPU port %d: %s\n", dp->cpu_dp->index,
+ 				   extack._msg);
++		/* Only such a driver keeps uppers apart from bridge VLANs */
++		if (ds->vlan_upper_filtering_always)
++			dsa_port_vlan_del(dp, &vlan);
+ 		return ret;
+ 	}
+ 
+@@ -1968,8 +1985,16 @@ static int dsa_user_clear_vlan(struct net_device *vdev, int vid, void *arg)
+ int dsa_user_manage_vlan_filtering(struct net_device *user,
+ 				   bool vlan_filtering)
+ {
++	struct dsa_switch *ds = dsa_user_to_port(user)->ds;
+ 	int err;
+ 
++	if (ds->vlan_upper_filtering_always) {
++		/* Already installed uppers must not be replayed/refcounted twice. */
++		if (user->features & NETIF_F_HW_VLAN_CTAG_FILTER)
++			return 0;
++		vlan_filtering = true;
++	}
++
+ 	if (vlan_filtering) {
+ 		user->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
+ 
+@@ -2719,7 +2744,7 @@ void dsa_user_setup_tagger(struct net_device *user)
+ 	user->hw_features |= NETIF_F_HW_TC;
+ 	if (user->needed_tailroom)
+ 		user->features &= ~(NETIF_F_SG | NETIF_F_FRAGLIST);
+-	if (ds->needs_standalone_vlan_filtering)
++	if (ds->needs_standalone_vlan_filtering || ds->vlan_upper_filtering_always)
+ 		user->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
+ 
+ 	user->lltx = true;
+diff --git a/net/ipv4/fib_trie.c b/net/ipv4/fib_trie.c
+index 6ce1867..006cbe3 100644
+--- a/net/ipv4/fib_trie.c
++++ b/net/ipv4/fib_trie.c
+@@ -1190,6 +1190,9 @@ static int fib_insert_alias(struct trie *t, struct key_vector *tp,
+ static void fib_remove_alias(struct trie *t, struct key_vector *tp,
+ 			     struct key_vector *l, struct fib_alias *old);
+ 
++/* Define route change notification chain. */
++static BLOCKING_NOTIFIER_HEAD(iproute_chain);	/* QCA NSS ECM support */
++
+ /* Caller must hold RTNL. */
+ int fib_table_insert(struct net *net, struct fib_table *tb,
+ 		     struct fib_config *cfg, struct netlink_ext_ack *extack)
+@@ -1380,6 +1383,9 @@ int fib_table_insert(struct net *net, struct fib_table *tb,
+ 	rtmsg_fib(RTM_NEWROUTE, htonl(key), new_fa, plen, new_fa->tb_id,
+ 		  &cfg->fc_nlinfo, nlflags);
+ succeeded:
++	blocking_notifier_call_chain(&iproute_chain,
++				     RTM_NEWROUTE, fi);
++
+ 	return 0;
+ 
+ out_remove_new_fa:
+@@ -1748,6 +1754,9 @@ int fib_table_delete(struct net *net, struct fib_table *tb,
+ 	if (READ_ONCE(fa_to_delete->fa_state) & FA_S_ACCESSED)
+ 		rt_cache_flush(cfg->fc_nlinfo.nl_net);
+ 
++	blocking_notifier_call_chain(&iproute_chain,
++				     RTM_DELROUTE, fa_to_delete->fa_info);
++
+ 	fib_release_info(fa_to_delete->fa_info);
+ 	alias_free_mem_rcu(fa_to_delete);
+ 	return 0;
+@@ -2385,6 +2394,20 @@ void __init fib_trie_init(void)
+ 					   0, SLAB_PANIC | SLAB_ACCOUNT, NULL);
+ }
+ 
++/* QCA NSS ECM support - Start */
++int ip_rt_register_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_register(&iproute_chain, nb);
++}
++EXPORT_SYMBOL(ip_rt_register_notifier);
++
++int ip_rt_unregister_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_unregister(&iproute_chain, nb);
++}
++EXPORT_SYMBOL(ip_rt_unregister_notifier);
++/* QCA NSS ECM support - End */
++
+ struct fib_table *fib_trie_table(u32 id, struct fib_table *alias)
+ {
+ 	struct fib_table *tb;
+diff --git a/net/ipv4/ip_gre.c b/net/ipv4/ip_gre.c
+index b15cc4e..9b1d571 100644
+--- a/net/ipv4/ip_gre.c
++++ b/net/ipv4/ip_gre.c
+@@ -1386,6 +1386,7 @@ static void ipgre_tap_setup(struct net_device *dev)
+ 	dev->netdev_ops	= &gre_tap_netdev_ops;
+ 	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
+ 	dev->priv_flags	|= IFF_LIVE_ADDR_CHANGE;
++	dev->priv_flags_ext	|= IFF_EXT_GRE_V4_TAP;
+ 	ip_tunnel_setup(dev, gre_tap_net_id);
+ }
+ 
+diff --git a/net/ipv6/ip6_gre.c b/net/ipv6/ip6_gre.c
+index ebd0198..0b3e19c 100644
+--- a/net/ipv6/ip6_gre.c
++++ b/net/ipv6/ip6_gre.c
+@@ -1905,6 +1905,7 @@ static void ip6gre_tap_setup(struct net_device *dev)
+ 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ 	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
+ 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
++	dev->priv_flags_ext |= IFF_EXT_GRE_V6_TAP;
+ 	netif_keep_dst(dev);
+ }
+ 
+diff --git a/net/ipv6/ndisc.c b/net/ipv6/ndisc.c
+index 7262356..fa4b50e 100644
+--- a/net/ipv6/ndisc.c
++++ b/net/ipv6/ndisc.c
+@@ -669,6 +669,7 @@ void ndisc_send_ns(struct net_device *dev, const struct in6_addr *solicit,
+ 	if (skb)
+ 		ndisc_send_skb(skb, daddr, saddr);
+ }
++EXPORT_SYMBOL(ndisc_send_ns);
+ 
+ void ndisc_send_rs(struct net_device *dev, const struct in6_addr *saddr,
+ 		   const struct in6_addr *daddr)
+diff --git a/net/ipv6/route.c b/net/ipv6/route.c
+index f3fc602..bba9c04 100644
+--- a/net/ipv6/route.c
++++ b/net/ipv6/route.c
+@@ -197,6 +197,9 @@ static void rt6_uncached_list_flush_dev(struct net_device *dev)
+ 	}
+ }
+ 
++/* Define route change notification chain. */
++ATOMIC_NOTIFIER_HEAD(ip6route_chain);	/* QCA NSS ECM support */
++
+ static inline const void *choose_neigh_daddr(const struct in6_addr *p,
+ 					     struct sk_buff *skb,
+ 					     const void *daddr)
+@@ -4622,6 +4625,10 @@ int ipv6_route_ioctl(struct net *net, unsigned int cmd, struct in6_rtmsg *rtmsg)
+ 		break;
+ 	}
+ 
++	if (!err)
++		atomic_notifier_call_chain(&ip6route_chain,
++					   (cmd == SIOCADDRT) ? RTM_NEWROUTE : RTM_DELROUTE, &cfg);
++
+ 	return err;
+ }
+ 
+@@ -5685,11 +5692,17 @@ static int inet6_rtm_delroute(struct sk_buff *skb, struct nlmsghdr *nlh,
+ 	}
+ 
+ 	if (cfg.fc_mp) {
+-		return ip6_route_multipath_del(&cfg, extack);
++		err = ip6_route_multipath_del(&cfg, extack);
+ 	} else {
+ 		cfg.fc_delete_all_nh = 1;
+-		return ip6_route_del(&cfg, extack);
++		err = ip6_route_del(&cfg, extack);
+ 	}
++
++	if (!err)
++		atomic_notifier_call_chain(&ip6route_chain,
++					   RTM_DELROUTE, &cfg);
++
++	return err;
+ }
+ 
+ static int inet6_rtm_newroute(struct sk_buff *skb, struct nlmsghdr *nlh,
+@@ -5706,9 +5719,15 @@ static int inet6_rtm_newroute(struct sk_buff *skb, struct nlmsghdr *nlh,
+ 		cfg.fc_metric = IP6_RT_PRIO_USER;
+ 
+ 	if (cfg.fc_mp)
+-		return ip6_route_multipath_add(&cfg, extack);
++		err = ip6_route_multipath_add(&cfg, extack);
+ 	else
+-		return ip6_route_add(&cfg, GFP_KERNEL, extack);
++		err = ip6_route_add(&cfg, GFP_KERNEL, extack);
++
++	if (!err)
++		atomic_notifier_call_chain(&ip6route_chain,
++					   RTM_NEWROUTE, &cfg);
++
++	return err;
+ }
+ 
+ /* add the overhead of this fib6_nh to nexthop_len */
+@@ -6550,6 +6569,20 @@ static int ip6_route_dev_notify(struct notifier_block *this,
+ 	return NOTIFY_OK;
+ }
+ 
++/* QCA NSS ECM support - Start */
++int rt6_register_notifier(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_register(&ip6route_chain, nb);
++}
++EXPORT_SYMBOL(rt6_register_notifier);
++
++int rt6_unregister_notifier(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_unregister(&ip6route_chain, nb);
++}
++EXPORT_SYMBOL(rt6_unregister_notifier);
++/* QCA NSS ECM support - End */
++
+ /*
+  *	/proc
+  */
+diff --git a/net/netfilter/Kconfig b/net/netfilter/Kconfig
+index 6c6a23c..abbbd03 100644
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -174,6 +174,13 @@ config NF_CONNTRACK_TIMEOUT
+ 
+ 	  If unsure, say `N'.
+ 
++config NF_CONNTRACK_DSCPREMARK_EXT
++	bool  'Connection tracking extension for dscp remark target'
++	depends on NETFILTER_ADVANCED
++	help
++	  This option enables support for connection tracking extension
++	  for dscp remark.
++
+ config NF_CONNTRACK_TIMESTAMP
+ 	bool  'Connection tracking timestamping'
+ 	depends on NETFILTER_ADVANCED
+diff --git a/net/netfilter/Makefile b/net/netfilter/Makefile
+index f54eed3..77ac8fc 100644
+--- a/net/netfilter/Makefile
++++ b/net/netfilter/Makefile
+@@ -14,6 +14,7 @@ nf_conntrack-$(CONFIG_NF_CONNTRACK_LABELS) += nf_conntrack_labels.o
+ nf_conntrack-$(CONFIG_NF_CONNTRACK_OVS) += nf_conntrack_ovs.o
+ nf_conntrack-$(CONFIG_NF_CT_PROTO_SCTP) += nf_conntrack_proto_sctp.o
+ nf_conntrack-$(CONFIG_NF_CT_PROTO_GRE) += nf_conntrack_proto_gre.o
++nf_conntrack-$(CONFIG_NF_CONNTRACK_DSCPREMARK_EXT) += nf_conntrack_dscpremark_ext.o
+ ifeq ($(CONFIG_NF_CONNTRACK),m)
+ nf_conntrack-$(CONFIG_DEBUG_INFO_BTF_MODULES) += nf_conntrack_bpf.o
+ else ifeq ($(CONFIG_NF_CONNTRACK),y)
+diff --git a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.c
+index 1498b27..6983289 100644
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -45,6 +45,9 @@
+ #include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/nf_conntrack_timestamp.h>
+ #include <net/netfilter/nf_conntrack_timeout.h>
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++#include <net/netfilter/nf_conntrack_dscpremark_ext.h>
++#endif
+ #include <net/netfilter/nf_conntrack_labels.h>
+ #include <net/netfilter/nf_conntrack_synproxy.h>
+ #include <net/netfilter/nf_nat.h>
+@@ -1755,6 +1758,9 @@ init_conntrack(struct net *net, struct nf_conn *tmpl,
+ 	nf_ct_acct_ext_add(ct, GFP_ATOMIC);
+ 	nf_ct_tstamp_ext_add(ct, GFP_ATOMIC);
+ 	nf_ct_labels_ext_add(ct);
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	nf_ct_dscpremark_ext_add(ct, GFP_ATOMIC);
++#endif
+ 
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	ecache = tmpl ? nf_ct_ecache_find(tmpl) : NULL;
+diff --git a/net/netfilter/nf_conntrack_dscpremark_ext.c b/net/netfilter/nf_conntrack_dscpremark_ext.c
+new file mode 100644
+index 0000000..678d27a
+--- /dev/null
++++ b/net/netfilter/nf_conntrack_dscpremark_ext.c
+@@ -0,0 +1,61 @@
++/*
++ **************************************************************************
++ * Copyright (c) 2014-2015, The Linux Foundation. All rights reserved.
++ * Permission to use, copy, modify, and/or distribute this software for
++ * any purpose with or without fee is hereby granted, provided that the
++ * above copyright notice and this permission notice appear in all copies.
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
++ * OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ **************************************************************************
++ */
++
++/* DSCP remark handling conntrack extension registration. */
++
++#include <linux/netfilter.h>
++#include <linux/slab.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/export.h>
++
++#include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_extend.h>
++#include <net/netfilter/nf_conntrack_dscpremark_ext.h>
++
++/* nf_conntrack_dscpremark_ext_set_dscp_rule_valid()
++ *	Set DSCP rule validity flag in the extension
++ */
++int nf_conntrack_dscpremark_ext_set_dscp_rule_valid(struct nf_conn *ct)
++{
++	struct nf_ct_dscpremark_ext *ncde;
++
++	ncde = nf_ct_dscpremark_ext_find(ct);
++	if (!ncde)
++		return -1;
++
++	ncde->rule_flags = NF_CT_DSCPREMARK_EXT_DSCP_RULE_VALID;
++	return 0;
++}
++EXPORT_SYMBOL(nf_conntrack_dscpremark_ext_set_dscp_rule_valid);
++
++/* nf_conntrack_dscpremark_ext_get_dscp_rule_validity()
++ *	Check if the DSCP rule flag is valid from the extension
++ */
++int nf_conntrack_dscpremark_ext_get_dscp_rule_validity(struct nf_conn *ct)
++{
++	struct nf_ct_dscpremark_ext *ncde;
++
++	ncde = nf_ct_dscpremark_ext_find(ct);
++	if (!ncde)
++		return NF_CT_DSCPREMARK_EXT_RULE_NOT_VALID;
++
++	if (ncde->rule_flags & NF_CT_DSCPREMARK_EXT_DSCP_RULE_VALID)
++		return NF_CT_DSCPREMARK_EXT_RULE_VALID;
++
++	return NF_CT_DSCPREMARK_EXT_RULE_NOT_VALID;
++}
++EXPORT_SYMBOL(nf_conntrack_dscpremark_ext_get_dscp_rule_validity);
+diff --git a/net/netfilter/nf_conntrack_ecache.c b/net/netfilter/nf_conntrack_ecache.c
+index cc8d8e8..a330b0c 100644
+--- a/net/netfilter/nf_conntrack_ecache.c
++++ b/net/netfilter/nf_conntrack_ecache.c
+@@ -278,7 +278,6 @@ void nf_conntrack_register_notifier(struct net *net,
+ 	mutex_lock(&nf_ct_ecache_mutex);
+ 	notify = rcu_dereference_protected(net->ct.nf_conntrack_event_cb,
+ 					   lockdep_is_held(&nf_ct_ecache_mutex));
+-	WARN_ON_ONCE(notify);
+ 	rcu_assign_pointer(net->ct.nf_conntrack_event_cb, new);
+ 	mutex_unlock(&nf_ct_ecache_mutex);
+ }
+diff --git a/net/netfilter/nf_conntrack_extend.c b/net/netfilter/nf_conntrack_extend.c
+index 0da105e..815b647 100644
+--- a/net/netfilter/nf_conntrack_extend.c
++++ b/net/netfilter/nf_conntrack_extend.c
+@@ -23,6 +23,7 @@
+ #include <net/netfilter/nf_conntrack_labels.h>
+ #include <net/netfilter/nf_conntrack_synproxy.h>
+ #include <net/netfilter/nf_conntrack_act_ct.h>
++#include <net/netfilter/nf_conntrack_dscpremark_ext.h>
+ #include <net/netfilter/nf_nat.h>
+ 
+ #define NF_CT_EXT_PREALLOC	128u /* conntrack events are on by default */
+@@ -52,6 +53,9 @@ static const u8 nf_ct_ext_type_len[NF_CT_EXT_NUM] = {
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 	[NF_CT_EXT_ACT_CT] = sizeof(struct nf_conn_act_ct_ext),
+ #endif
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	[NF_CT_EXT_DSCPREMARK] = sizeof(struct nf_ct_dscpremark_ext),
++#endif
+ };
+ 
+ static __always_inline unsigned int total_extension_size(void)
+@@ -83,6 +87,9 @@ static __always_inline unsigned int total_extension_size(void)
+ #endif
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 		+ sizeof(struct nf_conn_act_ct_ext)
++#endif
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	    + sizeof(struct nf_ct_dscpremark_ext)
+ #endif
+ 	;
+ }
+diff --git a/net/netfilter/nft_payload.c b/net/netfilter/nft_payload.c
+index e07888a..59e6e12 100644
+--- a/net/netfilter/nft_payload.c
++++ b/net/netfilter/nft_payload.c
+@@ -25,6 +25,13 @@
+ #include <linux/ipv6.h>
+ #include <net/sctp/checksum.h>
+ 
++/* QCA NSS ECM support - Start */
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++#include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_dscpremark_ext.h>
++#endif
++/* QCA NSS ECM support - End */
++
+ static bool nft_payload_rebuild_vlan_hdr(const struct sk_buff *skb, int mac_off,
+ 					 struct vlan_ethhdr *veth)
+ {
+@@ -833,6 +840,11 @@ static void nft_payload_set_eval(const struct nft_expr *expr,
+ 	int offset, csum_offset, vlan_hlen = 0;
+ 	struct sk_buff *skb = pkt->skb;
+ 	__wsum fsum, tsum;
++	/* QCA NSS ECM support - Start */
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	bool dscp_hooked = false;
++#endif
++	/* QCA NSS ECM support - End */
+ 
+ 	switch (priv->base) {
+ 	case NFT_PAYLOAD_LL_HEADER:
+@@ -892,10 +904,46 @@ static void nft_payload_set_eval(const struct nft_expr *expr,
+ 			goto err;
+ 	}
+ 
++	/* QCA NSS ECM support - Start */
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	/*
++	 * Flag a network-header write targeting the DSCP byte (e.g. an nft
++	 * 'ip dscp set' statement), so the conntrack DSCP-remark extension
++	 * can be marked valid below. Deliberately fires even when the
++	 * written value equals the current one: xt_DSCP validates the
++	 * extension whenever the target runs, and an 'ip dscp set' rule
++	 * must count as a QoS rule for flows that already carry the wanted
++	 * DSCP, or idempotent firewall configs would silently lose QoS
++	 * treatment. ECN-only writes hit the same byte and are accepted as
++	 * false positives: the resulting acceleration rule remarks with the
++	 * packet's own DSCP, a no-op.
++	 */
++	if (priv->base == NFT_PAYLOAD_NETWORK_HEADER && priv->offset <= 1) {
++		switch (nft_pf(pkt)) {
++		case NFPROTO_IPV4:
++		case NFPROTO_IPV6:
++			dscp_hooked = true;
++			break;
++		}
++	}
++#endif
++	/* QCA NSS ECM support - End */
+ 	if (skb_ensure_writable(skb, max(offset + priv->len, 0)) ||
+ 	    skb_store_bits(skb, offset, src, priv->len) < 0)
+ 		goto err;
+ 
++	/* QCA NSS ECM support - Start */
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	if (dscp_hooked) {
++		enum ip_conntrack_info ctinfo;
++		struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
++
++		if (ct)
++			nf_conntrack_dscpremark_ext_set_dscp_rule_valid(ct);
++	}
++#endif
++	/* QCA NSS ECM support - End */
++
+ 	if (priv->csum_type == NFT_PAYLOAD_CSUM_SCTP &&
+ 	    pkt->tprot == IPPROTO_SCTP &&
+ 	    skb->ip_summed != CHECKSUM_PARTIAL) {
+diff --git a/net/netfilter/xt_DSCP.c b/net/netfilter/xt_DSCP.c
+index cfa4451..f2b1073 100644
+--- a/net/netfilter/xt_DSCP.c
++++ b/net/netfilter/xt_DSCP.c
+@@ -15,6 +15,9 @@
+ 
+ #include <linux/netfilter/x_tables.h>
+ #include <linux/netfilter/xt_DSCP.h>
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++#include <net/netfilter/nf_conntrack_dscpremark_ext.h>
++#endif
+ 
+ MODULE_AUTHOR("Harald Welte <laforge@netfilter.org>");
+ MODULE_DESCRIPTION("Xtables: DSCP/TOS field modification");
+@@ -31,6 +34,10 @@ dscp_tg(struct sk_buff *skb, const struct xt_action_param *par)
+ {
+ 	const struct xt_DSCP_info *dinfo = par->targinfo;
+ 	u_int8_t dscp = ipv4_get_dsfield(ip_hdr(skb)) >> XT_DSCP_SHIFT;
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	struct nf_conn *ct;
++	enum ip_conntrack_info ctinfo;
++#endif
+ 
+ 	if (dscp != dinfo->dscp) {
+ 		if (skb_ensure_writable(skb, sizeof(struct iphdr)))
+@@ -39,6 +46,13 @@ dscp_tg(struct sk_buff *skb, const struct xt_action_param *par)
+ 		ipv4_change_dsfield(ip_hdr(skb), XT_DSCP_ECN_MASK,
+ 				    dinfo->dscp << XT_DSCP_SHIFT);
+ 
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++		ct = nf_ct_get(skb, &ctinfo);
++		if (!ct)
++			return XT_CONTINUE;
++
++		nf_conntrack_dscpremark_ext_set_dscp_rule_valid(ct);
++#endif
+ 	}
+ 	return XT_CONTINUE;
+ }
+@@ -48,13 +62,24 @@ dscp_tg6(struct sk_buff *skb, const struct xt_action_param *par)
+ {
+ 	const struct xt_DSCP_info *dinfo = par->targinfo;
+ 	u_int8_t dscp = ipv6_get_dsfield(ipv6_hdr(skb)) >> XT_DSCP_SHIFT;
+-
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++	struct nf_conn *ct;
++	enum ip_conntrack_info ctinfo;
++#endif
+ 	if (dscp != dinfo->dscp) {
+ 		if (skb_ensure_writable(skb, sizeof(struct ipv6hdr)))
+ 			return NF_DROP;
+ 
+ 		ipv6_change_dsfield(ipv6_hdr(skb), XT_DSCP_ECN_MASK,
+ 				    dinfo->dscp << XT_DSCP_SHIFT);
++
++#ifdef CONFIG_NF_CONNTRACK_DSCPREMARK_EXT
++		ct = nf_ct_get(skb, &ctinfo);
++		if (!ct)
++			return XT_CONTINUE;
++
++		nf_conntrack_dscpremark_ext_set_dscp_rule_valid(ct);
++#endif
+ 	}
+ 	return XT_CONTINUE;
+ }
+diff --git a/net/sched/sch_api.c b/net/sched/sch_api.c
+index df271cb..b44b19b 100644
+--- a/net/sched/sch_api.c
++++ b/net/sched/sch_api.c
+@@ -316,6 +316,7 @@ struct Qdisc *qdisc_lookup(struct net_device *dev, u32 handle)
+ out:
+ 	return q;
+ }
++EXPORT_SYMBOL(qdisc_lookup);
+ 
+ struct Qdisc *qdisc_lookup_rcu(struct net_device *dev, u32 handle)
+ {
