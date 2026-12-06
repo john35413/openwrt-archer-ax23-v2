@@ -28,6 +28,11 @@ rm -f "$core"/target/linux/qualcommax/patches-6.18/0999-wifinss-ref-*.patch
 #    and every patch directory), not a patch-by-patch merge into AX23 ath11k.
 cp "$src/Makefile" "$dst/Makefile"
 cp "$src/ath.mk" "$dst/ath.mk"
+# files/: qca-nss-pbuf init + uci, nss_diag, pbuf governor defaults, which
+# the reference kmod-ath11k packages under NSS. Runtime behaviour (it may
+# start qca-nss-ecm and set NSS sysctls) must be reviewed before any image.
+rm -rf "$dst/files"
+cp -R "$src/files" "$dst/files"
 for d in build subsys ath ath11k nss nss-extra; do
 	rm -rf "$dst/patches/$d"
 	cp -R "$src/patches/$d" "$dst/patches/$d"
