@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Offline safety gate for a strategy-B RAM-test FIT (EXPERIMENTAL, research only).
+
+    check-refb-ramtest.py --dtc DTC --orig ORIG.itb --ramtest RAMTEST.itb
+                          [--rootfs ROOTDIR] [--bin BINDIR] [--baseline-dts AX23.dts]
+
+Exit 0 only if every check passes:
+  A. validate_ramtest_fit.py ORIG RAMTEST: kernel byte-identical, every NAND
+     partition read-only, the RAM-test marker, nothing else changed, fits the
+     TFTP buffer below reserved memory.
+  B. the RAM-test DTB is the strategy-B candidate, layout A:
+     dts-candidate/check-candidate.py --layout=a on its decompiled text
+     (wcss-sec root PD, SMP2P bits, boot-args, BDF/M3 addresses, 48 MiB
+     window, reserved total unchanged when --baseline-dts is given).
+  C. --rootfs (the image's staged root): ath11k_ahb is not autoloaded
+     (no modules.d line loads ath11k or ath11k_ahb); the three .mbn links
+     resolve to .mdt files beside them; ath11k.ko carries the QMI
+     memory-request debug strings (ATH_DEBUG build); the NSS defaults keep
+     nss.general.wifi_offload=0 and no firewall default enables flow offload.
+  D. --bin (the build's bin/targets directory): no sysupgrade or factory
+     image exists, i.e. nothing flashable was produced.
+"""
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CANDIDATE_CHECK = HERE.parents[1] / "research" / "wifi-nss-ref-b" / "dts-candidate" / "check-candidate.py"
+DEBUG_STRINGS = (b"mem seg type %d size %d", b"req mem_seg[%d] %pad %u %u")
+LINKS = ("IPQ5018/hw1.0/q6_fw.mbn", "IPQ5018/hw1.0/m3_fw.mbn", "QCN6122/hw1.0/m3_fw.mbn")
+FAIL = []
+
+
+def check(ok, msg):
+    print(("PASS " if ok else "FAIL ") + msg)
+    if not ok:
+        FAIL.append(msg)
+
+
+def fit_fdt(blob):
+    """Return the fdt-1 data of a FIT, using validate_ramtest_fit's own FDT parser.
+
+    The validator is a script that runs its checks at import, so only its
+    definitions above the first check (imports and parse_fdt) are executed."""
+    src = (HERE / "validate_ramtest_fit.py").read_text()
+    ns = {}
+    exec(compile(src.split("FAIL = []")[0], "validate_ramtest_fit.py", "exec"), ns)
+    nodes, _ = ns["parse_fdt"](blob)
+    return nodes["/images/fdt-1"]["data"]
+
+
+def part_a(orig, ramtest):
+    r = subprocess.run([sys.executable, "-I", str(HERE / "validate_ramtest_fit.py"), str(orig), str(ramtest)],
+                       capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        if line.startswith(("FAIL", "RESULT")):
+            print("   A:", line)
+    check(r.returncode == 0, "A. validate_ramtest_fit: kernel identical, all partitions read-only, marker, fits")
+
+
+def part_b(dtc, ramtest, baseline):
+    with tempfile.TemporaryDirectory() as d:
+        dtb = Path(d) / "ramtest.dtb"
+        dts = Path(d) / "ramtest.dts"
+        dtb.write_bytes(fit_fdt(Path(ramtest).read_bytes()))
+        r = subprocess.run([dtc, "-q", "-I", "dtb", "-O", "dts", "-o", str(dts), str(dtb)], capture_output=True, text=True)
+        if r.returncode:
+            check(False, "B. RAM-test DTB decompiles: " + r.stderr.strip()[:200])
+            return
+        args = [sys.executable, "-I", str(CANDIDATE_CHECK), "--layout=a", str(dts)]
+        if baseline:
+            args.append(str(baseline))
+        r = subprocess.run(args, capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            if line.startswith("FAIL"):
+                print("   B:", line)
+        check(r.returncode == 0, "B. RAM-test DTB passes the candidate-A gate (check-candidate.py --layout=a)")
+
+
+SET0 = re.compile(r"^\s*uci -q set nss\.general\.wifi_offload='0'\s*$", re.M)
+SETS = re.compile(r"uci (?:-q )?set nss\.general\.wifi_offload=")
+GUARD_SAME_LINE = '[ -n "$(uci -q get nss.general.wifi_offload)" ] ||'
+GUARD_IF = 'if [ -z "$(uci -q get nss.general.wifi_offload)" ]; then'
+
+
+def fill_only(text):
+    """True if every wifi_offload setter only fills an empty value."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not SETS.search(line) or line.lstrip().startswith("#"):
+            continue
+        if line.lstrip().startswith(GUARD_SAME_LINE):
+            continue
+        prev = next((l.strip() for l in reversed(lines[:i]) if l.strip()), "")
+        if prev == GUARD_IF:
+            continue
+        return False
+    return True
+
+
+def wifi_offload_default(root):
+    """Static check of the first-boot order (uci-defaults run sorted by name).
+
+    Needed: an AX23-gated script sets wifi_offload='0' unconditionally, and
+    every script sorted after it only fills an empty value; no script sorted
+    before it sets the option; /etc/config/nss does not ship 1. In a RAM boot
+    the uci-defaults run on every boot, so this holds for each boot."""
+    files = sorted(p for p in (root / "etc" / "uci-defaults").glob("*") if p.is_file())
+    setters = [(p.name, p.read_text(errors="replace")) for p in files if SETS.search(p.read_text(errors="replace"))]
+    ax23 = [i for i, (n, t) in enumerate(setters) if "tplink,archer-ax23-v2" in t and SET0.search(t)]
+    if not ax23:
+        return False, f"C. wifi_offload: no AX23-gated uci-defaults sets 0 (setters: {[n for n, _ in setters]})"
+    first = ax23[0]
+    before = [n for n, _ in setters[:first]]
+    after_bad = [n for n, t in setters[first + 1:] if not fill_only(t)]
+    cfg = root / "etc" / "config" / "nss"
+    cfg1 = bool(cfg.is_file() and re.search(r"option\s+wifi_offload\s+'?1'?", cfg.read_text()))
+    good = not before and not after_bad and not cfg1
+    return good, (f"C. wifi_offload starts at 0: {setters[first][0]} sets it first; later setters fill only "
+                  f"({[n for n, _ in setters[first + 1:]]}); before={before} unconditional-after={after_bad} config1={cfg1}")
+
+
+def part_c(root):
+    root = Path(root)
+    loads = []
+    for f in sorted((root / "etc" / "modules.d").glob("*")) + sorted((root / "etc" / "modules-boot.d").glob("*")):
+        if f.is_file():
+            for line in f.read_text(errors="replace").splitlines():
+                w = line.split("#", 1)[0].split()
+                if w and w[0] in ("ath11k", "ath11k_ahb"):
+                    loads.append(f"{f.relative_to(root)}: {w[0]}")
+    check(not loads, f"C. ath11k is not autoloaded (modules.d lines loading it: {loads or 'none'})")
+    fw = root / "lib" / "firmware" / "ath11k"
+    for l in LINKS:
+        p = fw / l
+        target = p.resolve() if p.is_symlink() else None
+        good = (p.is_symlink() and target.parent == p.parent.resolve() and target.suffix == ".mdt"
+                and target.is_file())
+        check(good, f"C. {l} -> {p.readlink() if p.is_symlink() else 'not a link'}"
+                    f"{' (target present)' if good else ''}")
+    kos = list(root.glob("lib/modules/*/ath11k.ko"))
+    data = kos[0].read_bytes() if len(kos) == 1 else b""
+    check(len(kos) == 1 and all(s in data for s in DEBUG_STRINGS),
+          f"C. ath11k.ko is the ATH_DEBUG build (QMI mem-request strings present; modules found {len(kos)})")
+    check(*wifi_offload_default(root))
+    fwc = root / "etc" / "config" / "firewall"
+    flow = fwc.is_file() and re.search(r"option\s+flow_offloading(_hw)?\s+'?1'?", fwc.read_text())
+    check(not flow, "C. firewall defaults do not enable SW/HW flow offloading (ECM must not coexist with it)")
+
+
+def part_d(bindir):
+    found = [str(p) for p in Path(bindir).rglob("*") if p.is_file()
+             and re.search(r"(sysupgrade|factory)", p.name)]
+    check(not found, f"D. no flashable image in {bindir} ({found or 'none'})")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dtc", required=True)
+    ap.add_argument("--orig", required=True, type=Path)
+    ap.add_argument("--ramtest", required=True, type=Path)
+    ap.add_argument("--rootfs", type=Path)
+    ap.add_argument("--bin", type=Path)
+    ap.add_argument("--baseline-dts", type=Path)
+    a = ap.parse_args()
+    part_a(a.orig, a.ramtest)
+    part_b(a.dtc, a.ramtest, a.baseline_dts)
+    if a.rootfs:
+        part_c(a.rootfs)
+    if a.bin:
+        part_d(a.bin)
+    print("RESULT:", "PASS" if not FAIL else f"FAIL ({len(FAIL)})")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

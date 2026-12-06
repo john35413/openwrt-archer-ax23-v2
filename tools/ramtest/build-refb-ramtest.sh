@@ -1,0 +1,104 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# EXPERIMENTAL - STRATEGY-B RAM-TEST BUILD PROCEDURE - NOT FLASHABLE - NOT FOR DISTRIBUTION
+#
+#   AX23_RAMTEST_BUILD_APPROVED=<approval reference> \
+#     build-refb-ramtest.sh <core> <ref> <outdir>
+#
+# Builds ONE artefact: a RAM-test FIT for the Archer AX23 v2 that boots the
+# strategy-B Wi-Fi NSS stack from RAM with every NAND partition read-only.
+# It refuses to run without AX23_RAMTEST_BUILD_APPROVED: building it needs the
+# project owner's explicit approval (RAMBOOT-VALIDATION-DESIGN.md). Run it as
+# the build user under the build lock. It never flashes, uploads or publishes.
+#
+#   core: OpenWrt 98b1185 + this repository's patches, as for the compile
+#   ref:  kuncy7/openwrt-nss-edma 13b4ecf
+#
+# What it does, in order (stops at the first failure):
+#   1. stage strategy B (tools/stage-wifi-nss-ref-b.sh, incl. the .mbn links)
+#   2. DTS candidate A into the tree (dts-candidate/make-candidate.sh a);
+#      the original AX23 DTS is kept as *.pre-ramtest
+#   3. config: compile fragment (Wi-Fi NSS, 12.2/LOW, ECM) + ATH_DEBUG,
+#      initramfs only: squashfs/ubifs off, so no sysupgrade/factory image
+#   4. rootfs overlay (files/): /etc/modules.d/ath11k-ahb without a module
+#      line, so ath11k is loaded by hand (modprobe ath11k debug_mask=0x61)
+#   5. make (initramfs FIT only), then refuse if any sysupgrade/factory file
+#      exists anywhere under bin/
+#   6. tools/ramtest/make_ramtest_fit.sh: kernel byte-identical, all NAND
+#      partitions read-only, RAM-test marker; validate_ramtest_fit.py
+#   7. check-refb-ramtest.py: A (FIT), B (candidate-A DTB), C (rootfs), D (bin)
+#   8. copy only the RAM-test FIT + SHA256SUMS + check logs to <outdir>
+set -eu
+
+[ -n "${AX23_RAMTEST_BUILD_APPROVED:-}" ] || {
+	echo "refused: set AX23_RAMTEST_BUILD_APPROVED to the owner's approval reference" >&2
+	exit 64
+}
+[ $# = 3 ] || { echo "usage: build-refb-ramtest.sh <core> <ref> <outdir>" >&2; exit 64; }
+core=$(realpath "$1"); ref=$(realpath "$2"); out=$3
+top=$(dirname "$(realpath "$0")")/../..
+rb=$top/research/wifi-nss-ref-b
+[ "$(id -u)" != 0 ] || { echo "refused: run as the build user, not root" >&2; exit 64; }
+test "$(git -C "$core" rev-parse HEAD)" = 98b1185d039344553aaf8270d0661cfad4f0a54d
+test "$(git -C "$ref" rev-parse HEAD)" = 13b4ecfdaf944be08f4bc467b88ef5744e155f4d
+mkdir -p "$out"; log=$(realpath "$out")/build.log
+say() { printf '=== %s %s\n' "$(date -Is)" "$*" | tee -a "$log"; }
+say "approval reference: $AX23_RAMTEST_BUILD_APPROVED; research $(git -C "$top" rev-parse HEAD 2>/dev/null || echo unknown)"
+
+say "1. stage strategy B"
+sh "$top/tools/stage-wifi-nss-ref-b.sh" "$core" "$ref" >> "$log" 2>&1
+
+say "2. DTS candidate A"
+dts=$core/target/linux/qualcommax/dts
+[ -f "$dts/ipq5018-archer-ax23-v2.dts.pre-ramtest" ] || cp "$dts/ipq5018-archer-ax23-v2.dts" "$dts/ipq5018-archer-ax23-v2.dts.pre-ramtest"
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+sh "$rb/dts-candidate/make-candidate.sh" "$dts/ipq5018-archer-ax23-v2.dts.pre-ramtest" "$ref" "$tmp/cand" a >> "$log" 2>&1
+cp "$tmp/cand/ipq5018-qcn6122-wcss-sec.dtsi" "$tmp/cand/ipq5018-archer-ax23-v2.dts" "$dts/"
+
+say "3. config: Wi-Fi NSS + ECM + ATH_DEBUG, initramfs only"
+cd "$core"
+cat "$top/configs/v081-wifi-nss-compile.fragment" >> .config
+sed -i -e '/^CONFIG_PACKAGE_ATH_DEBUG[ =]/d' -e '/CONFIG_TARGET_ROOTFS_SQUASHFS[ =]/d' -e '/CONFIG_TARGET_ROOTFS_UBIFS[ =]/d' \
+	-e '/CONFIG_TARGET_ROOTFS_INITRAMFS[ =]/d' -e '/CONFIG_TARGET_ROOTFS_EXT4FS[ =]/d' .config
+cat >> .config <<'EOF'
+CONFIG_PACKAGE_ATH_DEBUG=y
+CONFIG_TARGET_ROOTFS_INITRAMFS=y
+# CONFIG_TARGET_ROOTFS_SQUASHFS is not set
+# CONFIG_TARGET_ROOTFS_UBIFS is not set
+# CONFIG_TARGET_ROOTFS_EXT4FS is not set
+EOF
+make defconfig >> "$log" 2>&1
+for want in 'CONFIG_PACKAGE_ATH_DEBUG=y' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' '# CONFIG_TARGET_ROOTFS_SQUASHFS is not set' \
+	'CONFIG_PACKAGE_kmod-qca-nss-ecm=y' 'CONFIG_ATH11K_NSS_SUPPORT=y' 'CONFIG_NSS_FIRMWARE_VERSION_12_2=y' 'CONFIG_NSS_MEM_PROFILE_LOW=y'; do
+	grep -qxF "$want" .config || { say "config check failed: $want"; exit 3; }
+done
+if grep -qE '^CONFIG_TARGET_ROOTFS_(SQUASHFS|UBIFS|EXT4FS)=y' .config; then say "a rootfs filesystem is enabled: refusing"; exit 3; fi
+
+say "4. rootfs overlay: no ath11k autoload"
+mkdir -p files/etc/modules.d
+printf '%s\n' '# RAM test: ath11k_ahb is loaded by hand (modprobe ath11k debug_mask=0x61; modprobe ath11k_ahb)' > files/etc/modules.d/ath11k-ahb
+
+say "5. build (initramfs FIT only)"
+make -j"$(nproc)" >> "$log" 2>&1 || make -j1 V=s >> "$log" 2>&1
+bad=$(find bin -type f \( -name '*sysupgrade*' -o -name '*factory*' \) | head -5)
+[ -z "$bad" ] || { say "flashable image produced, refusing: $bad"; exit 5; }
+init=$(ls bin/targets/qualcommax/ipq50xx/*tplink_archer-ax23-v2-initramfs-uImage.itb)
+
+say "6. RAM-test FIT"
+bash "$top/tools/ramtest/make_ramtest_fit.sh" "$core" "$init" "$tmp/ax23-refb-ramtest.itb" >> "$log" 2>&1
+
+say "7. offline safety gate"
+dtc=$(find build_dir -path '*linux-*/scripts/dtc/dtc' -type f | head -1)
+ksrc=$(dirname "$(dirname "$(dirname "$dtc")")")
+root=$(ls -d build_dir/target-aarch64_cortex-a53_musl/root-qualcommax)
+# baseline = today's AX23 (q6v5_mpd) DTB, from the preserved original DTS
+mkdir -p "$tmp/base"; cp "$dts/ipq5018-archer-ax23-v2.dts.pre-ramtest" "$tmp/base/ipq5018-archer-ax23-v2.dts"
+sh "$rb/dts-candidate/compile-dtb.sh" "$ksrc" "$dts" "$tmp/base/ipq5018-archer-ax23-v2.dts" "$tmp/base/baseline" >> "$log" 2>&1
+python3 -I "$top/tools/ramtest/check-refb-ramtest.py" --dtc "$dtc" --orig "$init" --ramtest "$tmp/ax23-refb-ramtest.itb" \
+	--rootfs "$root" --bin bin --baseline-dts "$tmp/base/baseline.dts" 2>&1 | tee "$out/check-refb-ramtest.txt" | tail -1
+grep -qx 'RESULT: PASS' "$out/check-refb-ramtest.txt" || { say "safety gate failed"; exit 7; }
+
+say "8. output"
+cp "$tmp/ax23-refb-ramtest.itb" "$out/"
+(cd "$out" && sha256sum ax23-refb-ramtest.itb > SHA256SUMS)
+say "done: $out/ax23-refb-ramtest.itb (RAM boot only; never flash; do not distribute)"

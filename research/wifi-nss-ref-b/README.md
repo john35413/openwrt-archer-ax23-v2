@@ -112,7 +112,9 @@ The AX23 DTS must move from the mpd model to the reference model:
 - **SMEM item 507, correction (2026-12-06, SOURCE REVIEWED):** the two drivers do **not** write identical content.
   - `q6v5_mpd` (`share_upd_info_to_q6`) writes `[u16 1][u16 len][boot-args]`, then `[u16 len]` and a `userpd_boot_info` table: type 2, pid, boot address and data size per user PD.
   - `wcss-sec` writes only `[u16 1][u16 len][boot-args]`.
-  - The 18 reference boards boot without the table, but on other firmware builds. Whether 01744 on AX23 needs it is a runtime question (`RAMBOOT-VALIDATION-DESIGN.md` §2).
+  - The reference configuration boots without the table, on the **same** firmware. Correction of the earlier "on other firmware builds": the reference package installs the same 01744 legacy tarball (`795809c7`) for 40 device profiles.
+  - Both drivers load all of `q6_fw` under PAS for the root PD; only mpd reloads per-PD writable segments and describes them in the table.
+  - No source change is justified. Whether 01744 on AX23 needs the table is a runtime question with a defined discriminator: `SMEM507-ANALYSIS.md`.
 - **Stock cross-check (Sply's stock DTB and boot log, SOURCE REVIEWED):**
   - **Matches the candidate exactly:**
     - SMP2P SMEM items 435/428, interrupt GIC 177, and mailbox bit 9
@@ -135,13 +137,17 @@ The AX23 DTS must move from the mpd model to the reference model:
 - **SCM, partly resolved:** the same SMC (SIP PIL cmd 0x17, PAS id 0xD) has already run on AX23 hardware through `qcom_scm_internal_wifi_powerup` in the mpd driver.
   - 0192 adds an `is_call_available` pre-check, and that check is unverified on this TZ.
   - If the pre-check fails, the result is `-95`. The check is not bypassed.
-- **Firmware package:** the root PD requests `q6_fw.mbn`, so the AX23 ath11k-firmware package needs the reference `.mbn` links. The reference Makefile installs three symlinks: `IPQ5018/hw1.0/m3_fw.mbn` and `q6_fw.mbn` → the `.mdt` files, and `QCN6122/hw1.0/m3_fw.mbn` → `m3_fw.mdt`. The AX23 package installs none of them. This is not done here, and no firmware is redistributed.
+- **Firmware package:** the root PD requests `q6_fw.mbn`, so the AX23 ath11k-firmware package needs the reference `.mbn` links. The reference Makefile installs three symlinks: `IPQ5018/hw1.0/m3_fw.mbn` and `q6_fw.mbn` → the `.mdt` files, and `QCN6122/hw1.0/m3_fw.mbn` → `m3_fw.mdt`. The AX23 package installs none of them. **Done (2026-12-06):** stage step 5 applies `files-patches/0002`, and the built package then carries exactly these three relative links (TARGET COMPILED, `tests/fw-mbn-links.test.py`). No firmware is added, changed or redistributed.
+- **QMI memory-request logging (TARGET COMPILED):** with `CONFIG_PACKAGE_ATH_DEBUG=y`, ath11k.ko contains the `mem seg type %d size %d` and `req mem_seg[...]` debug messages (`debug_mask=0x40`). They are absent from the non-debug build. The full stack still resolves with 0 unresolved symbols.
 - **ECM on this tree, resolved (2026-12-06, TARGET COMPILED):** `CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y` selects `NF_CONNTRACK_EVENTS=y`, as on Sply's v0.8.
   - qca-nss-ecm, vlan-mgr, dsa-nss, dwmac-nss and nss-tools-dwmac then compile together with the strategy-B Wi-Fi stack.
   - 20 modules share one vermagic, with 0 unresolved symbols.
   - `nss-dwmac-up` is the only ECM loader; the `qca-nss-ecm` init has no START line, and the pbuf init defers to `nss-dwmac-up`.
   - Lines: `configs/v081-wifi-nss-compile.fragment`. Verifier: `tools/verify-ecm-stack.sh`.
 - **First runtime validation:** `RAMBOOT-VALIDATION-DESIGN.md`. It is RAM boot only, uses a read-only FIT, does not autoload ath11k, adds a QMI debug build, and needs owner approval for each step.
+  - The build procedure is `tools/ramtest/build-refb-ramtest.sh`, which refuses to run without approval and produces the initramfs only.
+  - Its gate is `tools/ramtest/check-refb-ramtest.py`.
+  - Both are HOST TESTED with synthetic FITs and 13 negative controls (`tests/ramtest-safety.test.py`). No image has been built.
 - **Reference userspace packaged with kmod-ath11k (`files/`, staged as-is; source reviewed, not run).**
   - `qca-nss-pbuf.init` runs only when ath11k `nss_offload=1`. It writes the n2h/pbuf sysctls; on IPQ5018 at 256 MB these are `extra_pbuf_core0=800000`, `n2h_high_water_core0=16336`, `n2h_wifi_pool_buf=0` and `vm.percpu_pagelist_high_fraction=100`, the values the reference measured on a 256 MiB IPQ5018 + QCN6122 board.
   - **ECM ownership (resolved):** the reference `apply_sysctl` ran `/etc/init.d/qca-nss-ecm start` whenever `dev.nss.general.redirect` was 0. On the AX23, `nss-dwmac-up` owns ECM: it calls this init from `pbuf_tune` right after the arm, and loads ECM only later, after qca-nss-vlan, qca-nss-pppoe, qca-dsa-nss and the LAN bridge. So the reference init could start ECM early, through a second path. `files-patches/0001` skips that start when `/usr/sbin/nss-dwmac-up` is installed and logs it; other boards keep the reference behaviour, and the sysctls are unchanged. The stage script sha-checks the reference file and then applies the patch. Test: `tests/pbuf-ecm-owner.test.py` passes 3/3 cases under dash and busybox ash, and its negative control (the unpatched file) fails case 1. HOST TESTED.

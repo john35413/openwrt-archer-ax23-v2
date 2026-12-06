@@ -1,4 +1,4 @@
-# Strategy B: first runtime validation, RAM boot only (DESIGN, not built)
+# Strategy B: first runtime validation, RAM boot only (DESIGN and procedure, image not built)
 
 **Status:** design only. No image has been built. Nothing has been run on hardware, and no tester has been contacted.
 - Building the image, choosing a tester and every hardware step each need the owner's explicit approval first.
@@ -12,8 +12,10 @@
 | one ECM owner (nss-dwmac-up); pbuf init defers | HOST TESTED + packaged file checked | `tests/pbuf-ecm-owner.test.py`, VERIFY-ECM.log |
 | DTS candidate A compiles, gates and negative controls | HOST TESTED | `dts-candidate/`, `DTS-CANDIDATE-CHECK.log` |
 | SMP2P, spawn/stop/shutdown bits, reset GPIO, boot-args entry vs stock DTB | SOURCE REVIEWED against Sply's stock DTB | README §5 |
-| `.mbn` firmware links in the AX23 firmware package | **open**: candidate A needs `q6_fw.mbn`/`m3_fw.mbn` links; the AX23 package installs none | §3 |
-| debug build for QMI memory requests (`CONFIG_PACKAGE_ATH_DEBUG=y`) | **open**, not compiled | §3 |
+| `.mbn` firmware links in the AX23 firmware package | TARGET COMPILED: three relative links in the built package (stage step 5, `files-patches/0002`) | `tests/fw-mbn-links.test.py` 8/8; `outputs/dec08-sply/VERIFY-DBG.log` |
+| debug build for QMI memory requests (`CONFIG_PACKAGE_ATH_DEBUG=y`) | TARGET COMPILED: `CPTCFG_ATH11K_DEBUG=y`; `mem seg type %d size %d` and `req mem_seg[...]` present in ath11k.ko (absent before); stack still 0 unresolved | `VERIFY-DBG.log`, `VERIFY-ECM-DBG.log` |
+| SMEM 507 per-user-PD table | SOURCE REVIEWED: no source change justified; hardware discriminator defined | `SMEM507-ANALYSIS.md` |
+| build procedure and its safety gate | HOST TESTED with synthetic FITs (dummy payload): 1 positive path, 13 negative controls, approval guard, on-device read-only check | `tools/ramtest/build-refb-ramtest.sh`, `check-refb-ramtest.py`, `tests/ramtest-safety.test.py` |
 | tester with UART and a proven recovery path | **open**, Sply has no UART | §6 |
 
 ## 2. Unknowns this test exists to measure (not assumed anywhere)
@@ -27,7 +29,7 @@
    - Confirm the same line, and only that line, under strategy B. What the type is stays unnamed.
 4. **SMEM item 507 without the UPD table:**
    - The mpd driver writes a `userpd_boot_info` table after the boot-args; `wcss-sec` writes only `[u16 1][u16 len][bytes]`.
-   - The 18 reference boards run without it (source evidence). Whether 01744 on AX23 needs it is unknown.
+   - The reference ships the same 01744 package source for 40 device profiles on wcss-sec, all without it (source evidence, `SMEM507-ANALYSIS.md`). Whether 01744 on AX23 needs it is unknown until step 2.
 5. **Memory headroom with Wi-Fi NSS:**
    - Reference EX511 reports about 20 MB available and 52 MB slab.
    - AX23 v0.8 baseline: MemTotal 183008 kB, about 41.8–47.5 MB available.
@@ -38,15 +40,17 @@
 - **DTS:** candidate A (`dts-candidate/0001`), with the 48 MiB `wcss@4b000000` window and every reserved-memory node unchanged in total (60416 KiB). Variant B is the documented fallback, a separate image used only if A fails on a memory-assignment error.
 - **Firmware:** the existing package, plus three **links** only, the same as the reference package (`files-patches/0002`, applied by stage step 5): `IPQ5018/hw1.0/{q6_fw.mbn→q6_fw.mdt, m3_fw.mbn→m3_fw.mdt}` and `QCN6122/hw1.0/m3_fw.mbn→m3_fw.mdt`. No firmware file is added, changed or redistributed.
 - **Debug:** `CONFIG_PACKAGE_ATH_DEBUG=y`, so `debug_mask=0x61` (AHB|BOOT|QMI) logs each `mem seg type %d size %d` and `req mem_seg[...]`.
-- **Autoload:** ath11k and ath11k_ahb are **not** autoloaded. Their `modules.d` entry is moved aside in the RAM image's rootfs overlay, so the first boot reaches a shell with Wi-Fi idle.
+- **Autoload:** ath11k and ath11k_ahb are **not** autoloaded. OpenWrt writes the autoload as `/etc/modules.d/ath11k-ahb` (`AutoProbe`); the build's `files/` overlay replaces it with a comment-only file, so the first boot reaches a shell with Wi-Fi idle.
 - **Defaults:**
-  - `nss.general.wifi_offload=0` at first boot
+  - `nss.general.wifi_offload=0` at every boot: `98z-ax23-v08-nss-defaults` (AX23-gated) sets 0 before `99-nss-topology`, which only fills an empty value; an initramfs runs the uci-defaults on each boot
   - SW and HW flow offload off; ECM is started only by `nss-dwmac-up`
 - **Packaging:**
   - an initramfs FIT
   - then `tools/ramtest/make_ramtest_fit.sh <tree> <in.itb> <out.itb>`: the kernel is copied byte-identical, the fdt gets `read-only` on every NAND partition plus the marker `ax23,ram-test-read-only`
   - then `validate_ramtest_fit.py` must pass
-- **Not built:** no sysupgrade, factory or other flashable image. The FIT is never written to flash.
+  - then `check-refb-ramtest.py` A–D: FIT safety, the candidate-A DTB gate, the rootfs (no ath11k autoload, links, debug ath11k.ko, offload default, no flow offload default) and no flashable file under `bin/`
+  - the whole sequence is `tools/ramtest/build-refb-ramtest.sh`, which refuses to run without `AX23_RAMTEST_BUILD_APPROVED`
+- **Not built:** no sysupgrade, factory or other flashable image. squashfs/ubifs are switched off, so the device recipe produces only the initramfs FIT, and the procedure stops if any `*sysupgrade*`/`*factory*` file appears. The FIT is never written to flash.
 
 ## 4. Procedure (stop at the first failure; capture everything at each step)
 Precondition: the tester has UART (1.8 V on JP1, 115200 8N1) and a TFTP server. The unit runs its normal NAND firmware and boots it unchanged after any power cycle.

@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Offline validation of the strategy-B RAM-test safety checks. No image is built.
+
+The FITs here carry a dummy payload ("NOT-A-KERNEL" bytes) instead of a kernel,
+so nothing produced can boot. Inputs come from a build tree and earlier
+research output, none of which is in this repository:
+
+    RAMTEST_TREE=<core>                    # kernel dtc + staging mkimage
+    CANDIDATE_DIR=<dir with candidate.dtb, candidate-b.dtb, baseline.dtb, baseline.dts>
+    ATH11K_DEBUG_KO=<ATH_DEBUG ath11k.ko>  ATH11K_NODEBUG_KO=<non-debug ath11k.ko>
+    NSS_DEFAULTS=<core>/package/nss/nss-tools/files/nss-dwmac.defaults      (-> 99-nss-topology)
+    AX23_DEFAULTS=<core>/target/linux/qualcommax/ipq50xx/base-files/etc/uci-defaults/98z-ax23-v08-nss-defaults
+        python3 research/wifi-nss-ref-b/tests/ramtest-safety.test.py
+
+Checks:
+  1. make_ramtest_fit.sh + validate_ramtest_fit.py accept a candidate-A FIT;
+     check-refb-ramtest.py passes A-D on it with a good rootfs and bin dir;
+  2. every safety property fails the gate when broken (13 negative controls);
+  3. build-refb-ramtest.sh refuses without the approval variable and changes nothing;
+  4. ax23-ramboot-check.sh (on-device) fails a writable partition in a
+     marked RAM-test DT and passes an all-read-only one (fake sysfs).
+"""
+import os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+TOP = Path(__file__).resolve().parents[3]
+RT = TOP / "tools" / "ramtest"
+TREE = Path(os.environ["RAMTEST_TREE"])
+CAND = Path(os.environ["CANDIDATE_DIR"])
+DBG_KO = Path(os.environ["ATH11K_DEBUG_KO"])
+NODBG_KO = Path(os.environ["ATH11K_NODEBUG_KO"])
+NSS_DEFAULTS = Path(os.environ["NSS_DEFAULTS"])
+AX23_DEFAULTS = Path(os.environ["AX23_DEFAULTS"])
+DTC = next(TREE.glob("build_dir/target-*/linux-*/linux-*/scripts/dtc/dtc"))
+ENV = dict(os.environ, PATH=f"{DTC.parent}:{TREE}/staging_dir/host/bin:{os.environ['PATH']}")
+fails = 0
+
+
+def ok(cond, msg):
+    global fails
+    print(("PASS " if cond else "FAIL ") + msg)
+    fails += 0 if cond else 1
+
+
+def run(args, **kw):
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, env=ENV, **kw)
+
+
+def fit(work, name, kernel, dtb):
+    """A FIT with the OpenWrt AX23 layout (kernel-1, fdt-1, config@mp02.1)."""
+    its = work / f"{name}.its"
+    its.write_text(f"""/dts-v1/;
+/ {{
+	description = "ARM64 OpenWrt FIT (Flattened Image Tree)";
+	#address-cells = <1>;
+	images {{
+		kernel-1 {{
+			description = "ARM64 OpenWrt Linux-6.18.55";
+			data = /incbin/("{kernel}");
+			type = "kernel"; arch = "arm64"; os = "linux"; compression = "lzma";
+			load = <0x41000000>; entry = <0x41000000>;
+			hash-1 {{ algo = "crc32"; }}; hash-2 {{ algo = "sha1"; }};
+		}};
+		fdt-1 {{
+			description = "ARM64 OpenWrt tplink_archer-ax23-v2 device tree blob";
+			data = /incbin/("{dtb}");
+			type = "flat_dt"; arch = "arm64"; compression = "none";
+			hash-1 {{ algo = "crc32"; }}; hash-2 {{ algo = "sha1"; }};
+		}};
+	}};
+	configurations {{
+		default = "config@mp02.1";
+		config@mp02.1 {{ description = "OpenWrt tplink_archer-ax23-v2"; kernel = "kernel-1"; fdt = "fdt-1"; }};
+	}};
+}};
+""")
+    out = work / f"{name}.itb"
+    r = run(["mkimage", "-q", "-f", its, out])
+    assert r.returncode == 0, r.stderr
+    return out
+
+
+def dtb_edit(work, name, src_dtb, fn):
+    dts = work / f"{name}.dts"
+    run([DTC, "-q", "-I", "dtb", "-O", "dts", "-o", dts, src_dtb])
+    dts.write_text(fn(dts.read_text()))
+    out = work / f"{name}.dtb"
+    r = run([DTC, "-q", "-I", "dts", "-O", "dtb", "-o", out, dts])
+    assert r.returncode == 0, r.stderr
+    return out
+
+
+def rootfs(base, **broken):
+    root = base / "root"
+    (root / "etc/modules.d").mkdir(parents=True)
+    (root / "etc/uci-defaults").mkdir(parents=True)
+    (root / "etc/config").mkdir(parents=True)
+    line = "ath11k_ahb\n" if broken.get("autoload") else "# RAM test: loaded by hand\n"
+    (root / "etc/modules.d/ath11k-ahb").write_text(line)
+    (root / "etc/modules.d/mac80211").write_text("mac80211\n")
+    for chip, files in (("IPQ5018", ("q6_fw", "m3_fw")), ("QCN6122", ("m3_fw",))):
+        d = root / "lib/firmware/ath11k" / chip / "hw1.0"
+        d.mkdir(parents=True)
+        for f in files:
+            (d / f"{f}.mdt").write_bytes(b"dummy header, not firmware")
+            if not (broken.get("nolink") and chip == "QCN6122"):
+                (d / f"{f}.mbn").symlink_to(f"./{f}.mdt")
+    mods = root / "lib/modules/6.18.55"
+    mods.mkdir(parents=True)
+    shutil.copy(NODBG_KO if broken.get("nodebug") else DBG_KO, mods / "ath11k.ko")
+    ax23 = AX23_DEFAULTS.read_text()
+    if broken.get("offload"):
+        ax23 = ax23.replace("wifi_offload='0'", "wifi_offload='1'")
+    if not broken.get("no98z"):
+        (root / "etc/uci-defaults/98z-ax23-v08-nss-defaults").write_text(ax23)
+    topo = NSS_DEFAULTS.read_text()
+    if broken.get("unguarded"):
+        topo += "\nuci set nss.general.wifi_offload='1'\n"
+    (root / "etc/uci-defaults/99-nss-topology").write_text(topo)
+    fw = "config defaults\n\toption input 'REJECT'\n" + ("\toption flow_offloading '1'\n" if broken.get("flow") else "")
+    (root / "etc/config/firewall").write_text(fw)
+    return root
+
+
+def gate(work, orig, ramtest, root=None, bindir=None, baseline=True):
+    args = [sys.executable, "-I", RT / "check-refb-ramtest.py", "--dtc", DTC, "--orig", orig, "--ramtest", ramtest]
+    if root:
+        args += ["--rootfs", root]
+    if bindir:
+        args += ["--bin", bindir]
+    if baseline:
+        args += ["--baseline-dts", CAND / "baseline.dts"]
+    r = run(args)
+    return r.returncode, r.stdout
+
+
+with tempfile.TemporaryDirectory() as d:
+    w = Path(d)
+    kernel = w / "kernel.bin"
+    kernel.write_bytes(b"NOT-A-KERNEL" * 87382)     # ~1 MiB dummy payload
+    orig = fit(w, "orig", kernel, CAND / "candidate.dtb")
+    out = w / "ramtest.itb"
+    r = run(["bash", RT / "make_ramtest_fit.sh", TREE, orig, out])
+    ok(r.returncode == 0 and "RESULT: PASS" in r.stdout,
+       "make_ramtest_fit.sh + validate_ramtest_fit.py accept the candidate-A FIT")
+    ok("partitions: 16 read-only: 16" in r.stdout, "all 16 NAND partitions marked read-only")
+    if r.returncode:
+        print(r.stdout[-2500:], r.stderr[-2500:])
+        sys.exit(1)
+    good_root = rootfs(w / "good")
+    good_bin = w / "bin-good"
+    (good_bin / "targets").mkdir(parents=True)
+    (good_bin / "targets" / "openwrt-qualcommax-ipq50xx-tplink_archer-ax23-v2-initramfs-uImage.itb").write_bytes(b"x")
+    rc, txt = gate(w, orig, out, good_root, good_bin)
+    ok(rc == 0 and txt.strip().endswith("RESULT: PASS"), "check-refb-ramtest.py: A, B, C and D all pass")
+    if rc:
+        print(txt)
+
+    rt_dtb = w / "ramtest-fdt.dtb"
+    rt_dtb.write_bytes(Path(str(out)[:-4] + ".dtb").read_bytes())
+
+    def neg(name, expect, rc_txt):
+        rc, txt = rc_txt
+        failed = [l for l in txt.splitlines() if l.startswith("FAIL")]
+        ok(rc != 0 and any(l.startswith("FAIL " + expect) for l in failed),
+           f"negative {name}: gate fails at {expect} ({len(failed)} FAIL lines)")
+
+    # A: kernel changed, one partition writable, marker missing
+    k2 = w / "kernel2.bin"
+    k2.write_bytes(kernel.read_bytes()[:-1] + b"Y")
+    neg("kernel changed", "A.", gate(w, orig, fit(w, "n1", k2, rt_dtb)))
+    rw = dtb_edit(w, "n2", rt_dtb, lambda s: s.replace("read-only;", "", 1))
+    neg("one partition writable", "A.", gate(w, orig, fit(w, "n2", kernel, rw)))
+    nomark = dtb_edit(w, "n3", rt_dtb, lambda s: re.sub(r"\tax23,ram-test-read-only = [^;]*;\n", "", s, count=1))
+    neg("RAM-test marker missing", "A.", gate(w, orig, fit(w, "n3", kernel, nomark)))
+    # B: wrong DT model (layout B, and today's mpd DTB), each wrapped as a valid read-only RAM-test FIT
+    for tag, src in (("candidate layout B", "candidate-b.dtb"), ("mpd baseline DTB", "baseline.dtb")):
+        o = fit(w, f"o-{tag[:4]}", kernel, CAND / src)
+        rt = w / f"rt-{tag[:4]}.itb"
+        run(["bash", RT / "make_ramtest_fit.sh", TREE, o, rt])
+        neg(tag, "B.", gate(w, o, rt))
+    # C: rootfs properties
+    for tag, kw in (("ath11k autoloaded", {"autoload": 1}), ("QCN6122 m3_fw.mbn link missing", {"nolink": 1}),
+                    ("non-debug ath11k.ko", {"nodebug": 1}), ("AX23 default sets wifi_offload=1", {"offload": 1}),
+                    ("no AX23 wifi_offload default", {"no98z": 1}),
+                    ("later unguarded wifi_offload=1", {"unguarded": 1}),
+                    ("firewall flow offload on", {"flow": 1})):
+        neg(tag, "C.", gate(w, orig, out, rootfs(w / tag.replace(" ", "_"), **kw)))
+    # D: a flashable image in bin/
+    bad_bin = w / "bin-bad"
+    shutil.copytree(good_bin, bad_bin)
+    (bad_bin / "targets" / "openwrt-qualcommax-ipq50xx-tplink_archer-ax23-v2-squashfs-sysupgrade.bin").write_bytes(b"x")
+    neg("sysupgrade image in bin", "D.", gate(w, orig, out, good_root, bad_bin))
+
+    # 3. procedure guard
+    fake = w / "core"
+    fake.mkdir()
+    r = run(["sh", RT / "build-refb-ramtest.sh", fake, fake, w / "o"])
+    ok(r.returncode == 64 and "refused" in r.stderr and not (w / "o").exists() and not any(fake.iterdir()),
+       "build-refb-ramtest.sh refuses without AX23_RAMTEST_BUILD_APPROVED and changes nothing")
+
+    # 4. on-device check in strict mode, against a fake sysfs/procfs
+    def device(writable):
+        f = w / ("dev-rw" if writable else "dev-ro")
+        (f / "proc/device-tree").mkdir(parents=True)
+        (f / "proc/device-tree/ax23,ram-test-read-only").write_text("x")
+        (f / "proc/mounts").write_text("rootfs / rootfs rw 0 0\n")
+        (f / "proc/mtd").write_text("dev: size erasesize name\n")
+        for i, n in enumerate(("0:SBL1", "0:APPSBLENV", "rootfs", "data")):
+            m = f / f"sys/class/mtd/mtd{i}"
+            m.mkdir(parents=True)
+            (m / "name").write_text(n + "\n")
+            (m / "flags").write_text("0x400\n" if writable and n == "rootfs" else "0x0\n")
+        (f / "sys/class/ubi").mkdir(parents=True)
+        bindir = f / "bin"
+        bindir.mkdir()
+        for tool in ("dmesg", "iw", "uname"):
+            (bindir / tool).write_text("#!/bin/sh\nexit 0\n")
+            (bindir / tool).chmod(0o755)
+        s = (RT / "ax23-ramboot-check.sh").read_text()
+        for p in ("/proc/device-tree", "/proc/mounts", "/proc/mtd", "/proc/cmdline", "/sys/class/mtd", "/sys/class/ubi"):
+            s = s.replace(p, str(f) + p)
+        (f / "check.sh").write_text(s)
+        e = dict(ENV, PATH=f"{bindir}:{ENV['PATH']}")
+        return subprocess.run(["busybox", "sh", str(f / "check.sh"), "early"], capture_output=True, text=True, env=e)
+
+    r = device(False)
+    ok(r.returncode == 0 and "RAM-test read-only image: 1" in r.stdout and "early checks done, failures=0" in r.stdout,
+       "ax23-ramboot-check.sh early: marked DT, all partitions read-only -> 0 failures")
+    r = device(True)
+    ok(r.returncode != 0 and "FAIL: rootfs must be read-only in the RAM-test image" in r.stdout,
+       "ax23-ramboot-check.sh early: one writable partition in a marked DT -> FAIL")
+
+print("RESULT:", "ALL PASS" if fails == 0 else f"{fails} FAILED")
+sys.exit(1 if fails else 0)
