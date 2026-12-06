@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # EXPERIMENTAL - DTS CANDIDATE ONLY - NOT BOOT TESTED - NOT FLASHABLE
 #
-#   make-candidate.sh <ax23-dts> <ref> <outdir>
+#   make-candidate.sh <ax23-dts> <ref> <outdir> [a|b]
+#     a (default): AX23-address-preserving layout (0001 only)
+#     b:           reference layout variant (0001, then 0002)
 #     ax23-dts: target/linux/qualcommax/dts/ipq5018-archer-ax23-v2.dts as committed
 #               (LF line endings; sha256-checked)
 #
@@ -25,4 +27,9 @@ cp "$ref/target/linux/qualcommax/dts/ipq5018-qcn6122.dtsi" "$out/ipq5018-qcn6122
 cp "$ax23dts" "$out/ipq5018-archer-ax23-v2.dts"
 echo "e7a59e653f137d49203619f001a24d65d580909b71096c4a983fc3de1b761291  $out/ipq5018-archer-ax23-v2.dts" | sha256sum -c -
 patch -d "$out" -p1 --no-backup-if-mismatch < "$here/0001-ax23-dts-wcss-sec-candidate.patch"
+case "${4:-a}" in
+a) ;;
+b) patch -d "$out" -p1 --no-backup-if-mismatch < "$here/0002-ax23-dts-variant-b-reference-layout.patch" ;;
+*) echo "unknown variant ${4}" >&2; exit 2 ;;
+esac
 printf '%s\n' "DTS candidate written to $out (research only; not an image)."

@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Static checks of a decompiled AX23 DTB against the strategy-B Q6 gates.
 
-    python3 check-candidate.py <candidate.dts> [<baseline.dts>]
+    python3 check-candidate.py [--layout=a|b] <candidate.dts> [<baseline.dts>]
+
+--layout=a (default): the AX23-address-preserving layout (QCN6122 BDF at the
+hardware-proven 0x4d100000, no IPQ5018 M3 dump).
+--layout=b: the reference layout (QCN6122 BDF 0x4d200000, IPQ5018 M3 dump
+0x4d100000), as on every wcss-sec board of the reference tree.
 
 Both files are `dtc -I dtb -O dts` output. The baseline is the current AX23
 (q6v5_mpd) DTB; when given, the reserved-memory total and boot-args are
@@ -20,8 +25,15 @@ WCSS = (0x4b000000, 0x4e000000)          # wcss@4b000000, 48 MiB, today
 ROOT_FW = (0x4b000000, 0x4c247000)       # q6_fw.mdt
 M3_FW = {'ipq5018': (0x4c440000, 0x4c480000), 'qcn6122': (0x4c4a0000, 0x4c4e0000)}
 BOARD_SIZE = 256 * 1024                  # hw_params.fw.board_size, both chips
-EXPECT_BDF = {'wifi': 0x4c400000, 'wifi1': 0x4d100000}   # AX23, hardware-proven
-EXPECT_M3_DUMP = {'wifi': None, 'wifi1': 0x4df00000}
+LAYOUTS = {
+    'a': ({'wifi': 0x4c400000, 'wifi1': 0x4d100000},     # AX23 q6v5_mpd, hardware-proven
+          {'wifi': None, 'wifi1': 0x4df00000}),
+    'b': ({'wifi': 0x4c400000, 'wifi1': 0x4d200000},     # reference wcss-sec boards
+          {'wifi': 0x4d100000, 'wifi1': 0x4df00000}),
+}
+LAYOUT = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--layout=')), 'a')
+ARGS = [a for a in sys.argv[1:] if not a.startswith('--layout=')]
+EXPECT_BDF, EXPECT_M3_DUMP = LAYOUTS[LAYOUT]
 EXPECT_BOOT_ARGS = [0x2, 0x4, 0x2, 0x1b, 0x0, 0x0]
 EXPECT_UPD = {'wifi': 1, 'wifi1': 2}
 
@@ -74,9 +86,9 @@ def reserved(nodes):
 
 
 def main():
-    cand = parse(sys.argv[1])
-    base = parse(sys.argv[2]) if len(sys.argv) > 2 else None
-    fails, notes = [], []
+    cand = parse(ARGS[0])
+    base = parse(ARGS[1]) if len(ARGS) > 1 else None
+    fails, notes = [], [f'layout {LAYOUT}']
     ph = by_phandle(cand)
     regs = reserved(cand)
 

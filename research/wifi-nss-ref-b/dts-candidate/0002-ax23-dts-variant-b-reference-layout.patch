@@ -1,0 +1,44 @@
+--- a/ipq5018-archer-ax23-v2.dts
++++ b/ipq5018-archer-ax23-v2.dts
+@@ -95,21 +95,16 @@
+ 		/delete-node/ sbl@4aa00000;
+ 
+ 		/*
+-		 * Wi-Fi NSS research candidate (NOT BOOT TESTED). The QMI-visible
+-		 * addresses of the hardware-proven q6v5_mpd layout are kept: the
+-		 * IPQ5018 BDF at 0x4c400000 (start of q6-region-ipq5018 from the
+-		 * included dtsi), the QCN6122 BDF at 0x4d100000 and its M3 dump at
+-		 * 0x4df00000. ath11k places a radio's BDF at the start of its
+-		 * "q6-region", so the QCN6122 region starts at 0x4d100000. The
+-		 * IPQ5018 M3 dump is not requested today (no qcom,m3-dump-addr), so
+-		 * the reference's m3-dump-ipq5018@4d100000 is dropped rather than
+-		 * moved. The regions tile 0x4b000000..0x4e000000 with no gap, which is
+-		 * the same 48 MiB that wcss@4b000000 reserves today.
++		 * Wi-Fi NSS research candidate B (NOT BOOT TESTED): the reference
++		 * layout, used unchanged by every wcss-sec board in the reference tree
++		 * with the same WLAN.HK.2.7.0.1-01744 firmware. It keeps the IPQ5018
++		 * BDF at 0x4c400000 and the QCN6122 M3 dump at 0x4df00000, adds the
++		 * reference IPQ5018 M3 dump at 0x4d100000 (from the included dtsi) and
++		 * moves the QCN6122 BDF from 0x4d100000 to 0x4d200000. The same 48 MiB
++		 * 0x4b000000..0x4e000000 is tiled with no gap.
+ 		 */
+-		/delete-node/ m3-dump-ipq5018@4d100000;
+-
+-		q6_region_qcn6122_1: q6-region-qcn6122-1@4d100000 {
+-			reg = <0x0 0x4d100000 0x0 0xe00000>;
++		q6_region_qcn6122_1: q6-region-qcn6122-1@4d200000 {
++			reg = <0x0 0x4d200000 0x0 0xd00000>;
+ 			no-map;
+ 		};
+ 
+@@ -394,9 +389,7 @@
+ 	qcom,rproc = <&q6v5_wcss>;
+ 	qcom,ath11k-calibration-variant = "TP-Link-Archer-AX23-v2";
+ 	qcom,ath11k-fw-memory-mode = <2>;
+-	/* No m3-dump: IPQ5018 M3 dump stays unassigned, as on q6v5_mpd. */
+-	memory-region = <&q6_region_ipq5018>, <&q6_region_ipq5018>;
+-	memory-region-names = "q6-region", "m3-region";
++	/* memory-region from the included dtsi, with m3-dump-ipq5018. */
+ };
+ 
+ /* QCN6122 radio, user PD 2 (spawn bit 16 in the included dtsi). */

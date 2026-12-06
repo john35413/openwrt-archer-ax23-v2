@@ -36,10 +36,21 @@ The reference ath11k (`ahb.c`/`qmi.c`) takes the BDF and HOST_DDR address from t
 - **`m3_dump_ipq5018@4d100000` is deleted.** Today the AX23 passes no M3 dump address for IPQ5018, so dropping it keeps today's behaviour, and that address now belongs to the QCN6122 BDF.
 - **The IPQ5018 `m3-region` is its own `q6-region`.** The reference board DTS does the same.
 
+### 2.1 Variant B: the reference layout (an alternative, not the default)
+
+All 18 wcss-sec boards in the reference tree use the reference split unchanged, with the same 01744 firmware. These include TP-Link Archer AX55 v1 and Magic RC3000 v2/v3, which use the same type-2 boot-args form as AX23. The split is 20 MiB root, 13 MiB IPQ5018, a 1 MiB IPQ5018 M3 dump at 0x4d100000, 13 MiB QCN6122 at 0x4d200000, and a 1 MiB QCN6122 M3 dump.
+
+The same firmware therefore runs with the QCN6122 BDF at 0x4d100000 (AX23 mpd) on some boards and at 0x4d200000 (reference wcss-sec) on others. That suggests the BDF location is chosen by the host rather than fixed in firmware. This is an inference from source and board data, not a hardware result on AX23.
+
+`0002-ax23-dts-variant-b-reference-layout.patch`, applied on top of 0001 (`make-candidate.sh … b`), produces that layout. It uses the same 48 MiB, the same reserved total, and the same IPQ5018 BDF and QCN6122 M3 dump addresses, but it moves the QCN6122 BDF.
+
+**Variant A stays the default.** It follows Sply's direction to keep the OpenWrt firmware's proven layout and changes fewer things at once. B is the fallback if A fails at QMI memory assignment on hardware, because B has fleet evidence under the wcss-sec driver itself.
+
 ## 3. Files
 
 - `0001-ax23-dts-wcss-sec-candidate.patch`: a unified diff against `ipq5018-archer-ax23-v2.dts` (LF blob sha256 `e7a59e65…`).
-- `make-candidate.sh <ax23-dts> <ref-tree> <outdir>`:
+- `0002-ax23-dts-variant-b-reference-layout.patch`: variant B, applied on top of 0001.
+- `make-candidate.sh <ax23-dts> <ref-tree> <outdir> [a|b]`:
   - checks the reference HEAD `13b4ecf` and the sha256 of both inputs
   - copies the reference `ipq5018-qcn6122.dtsi` verbatim as `ipq5018-qcn6122-wcss-sec.dtsi`
   - applies the patch
@@ -62,6 +73,7 @@ The reference ath11k (`ahb.c`/`qmi.c`) takes the BDF and HOST_DDR address from t
   3. An overlapping 15 MiB QCN6122 region gives an overlap.
   4. UPD3 boot-args give a boot-args mismatch.
   5. An IPQ5018 `m3-region` set to the root region fails the M3 containment check.
+- **Variant B:** compiles (28448 B, 6 dtc warnings) and passes `--layout=b`. The cross controls fail as intended: B checked under layout a fails, and A checked under layout b fails, each on the QCN6122 BDF and the IPQ5018 M3 dump.
 
 ## 5. What this does not establish (open gates)
 
