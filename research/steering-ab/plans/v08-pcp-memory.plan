@@ -1,0 +1,28 @@
+# ax23-steer-ab plan: per-CPU page list A/B (memory only, no steering).
+# UNTESTED DESIGN. Run it separately from the steering plan, with the same
+# client load, so only one variable changes.
+#
+# P100 sets vm.percpu_pagelist_high_fraction=100, the value the reference
+# qca-nss-pbuf init uses on IPQ5018 at 256 MB. Source reading of the 6.18
+# mm/page_alloc.c (zone_highsize):
+#   0       high = low watermark / split .. managed / 8 / split, auto-tuned;
+#           with about 180 MB managed this allows several MiB per CPU
+#   100     high = managed / 100 / split, auto-tuning off (~0.9 MiB per CPU)
+# Pages held on the per-CPU lists are not counted in NR_FREE_PAGES, so they are
+# invisible to MemAvailable and to the GFP_ATOMIC watermark checks. Smaller
+# lists can therefore raise MemAvailable and atomic headroom under bursts.
+# They can also cost throughput (more zone-lock trips), so the report needs
+# client goodput, softnet drops and MemAvailable together.
+# The value is restored to the captured baseline (normally 0) after every phase.
+# min_free_kbytes and every reservation are untouched.
+
+phase A0.1
+phase P100.1
+pcp 100
+phase A1.1
+phase P100.2
+pcp 100
+phase A2.1
+phase P100.3
+pcp 100
+phase A3.1

@@ -1,0 +1,78 @@
+# ax23-steer-ab plan for v0.8 (wired NSS, nss.general.wifi_offload=0).
+# UNTESTED DESIGN. IRQ numbers are from Sply's 2026-12-06 snapshot (#10,
+# comment 7463214497) and can differ after a reboot or another image:
+# regenerate them from /proc/interrupts before use. The harness refuses an IRQ
+# whose /proc/interrupts name differs from the plan, and refuses every nss_*
+# interrupt.
+#
+# One variable per experiment; every phase starts from the restored baseline.
+# Baselines (A*) sit between experiments so drift over time is visible, and
+# each experiment repeats three times (.1/.2/.3) with a different neighbour
+# order, so the report can say "better on every repetition" or nothing.
+#
+# R1  RPS on the WAN user port: the downlink host path (N2H NAPI on CPU0)
+#     hands routing/NAT/bridge/Wi-Fi TX to CPU1.
+# R2  RPS on the conduit eth0: the same split one step earlier (before the
+#     DSA untag). Compare with R1; do not combine them.
+# R3  br-lan RPS off: control for the existing rps_default_mask=e effect on
+#     the uplink (br-lan currently steers to CPU1).
+# I1  QCN6122 copy-engine IRQs to CPU0.
+# I2  half of the QCN6122 DP_EXT_IRQ ring groups to CPU0.
+
+phase A0.1
+phase R1.1
+rps wan rx-0 2
+phase A1.1
+phase R2.1
+rps eth0 rx-0 2
+phase A2.1
+phase R3.1
+rps br-lan rx-0 0
+phase A3.1
+phase I1.1
+irq 64 0 ce1
+irq 65 0 ce2
+irq 66 0 ce3
+phase A4.1
+phase I2.1
+irq 72 0 DP_EXT_IRQ
+irq 73 0 DP_EXT_IRQ
+phase A5.1
+
+phase I2.2
+irq 72 0 DP_EXT_IRQ
+irq 73 0 DP_EXT_IRQ
+phase A0.2
+phase I1.2
+irq 64 0 ce1
+irq 65 0 ce2
+irq 66 0 ce3
+phase A1.2
+phase R3.2
+rps br-lan rx-0 0
+phase A2.2
+phase R2.2
+rps eth0 rx-0 2
+phase A3.2
+phase R1.2
+rps wan rx-0 2
+phase A4.2
+
+phase R2.3
+rps eth0 rx-0 2
+phase A0.3
+phase R1.3
+rps wan rx-0 2
+phase A1.3
+phase I1.3
+irq 64 0 ce1
+irq 65 0 ce2
+irq 66 0 ce3
+phase A2.3
+phase I2.3
+irq 72 0 DP_EXT_IRQ
+irq 73 0 DP_EXT_IRQ
+phase A3.3
+phase R3.3
+rps br-lan rx-0 0
+phase A4.3
