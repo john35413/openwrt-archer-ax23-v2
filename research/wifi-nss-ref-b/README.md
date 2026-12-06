@@ -104,7 +104,7 @@ The AX23 DTS must move from the mpd model to the reference model:
 - **SCM:** confirm that the AX23 QSEE implements the Wi-Fi power-mode call (0192 checks for it, and then the internal radio cannot be powered).
 - **Reference userspace packaged with kmod-ath11k (`files/`, staged as-is; source reviewed, not run).**
   - `qca-nss-pbuf.init` runs only when ath11k `nss_offload=1`. It writes the n2h/pbuf sysctls; on IPQ5018 at 256 MB these are `extra_pbuf_core0=800000`, `n2h_high_water_core0=16336`, `n2h_wifi_pool_buf=0` and `vm.percpu_pagelist_high_fraction=100`, the values the reference measured on a 256 MiB IPQ5018 + QCN6122 board.
-  - **Hazard:** its `apply_sysctl` runs `/etc/init.d/qca-nss-ecm start` whenever `dev.nss.general.redirect` is 0, without checking whether SW flow offload is enabled. Before any image, gate this on the AX23 wired-NSS flow-ownership rule (no ECM together with SW flow offload) or confirm that `nss-dwmac.init` already guarantees it.
+  - **Hazard:** its `apply_sysctl` runs `/etc/init.d/qca-nss-ecm start` whenever `dev.nss.general.redirect` is 0, without checking whether SW flow offload is enabled. On the AX23, ECM is owned by `nss-dwmac-up`. It runs `modprobe ecm` after the arm; `nss-offload.defaults` sets `flow_offloading=0`/`_hw=0`, and `nss-dwmac-up` only warns if a flowtable is active. The pbuf init would be a second, unordered ECM starter. Before any image, drop that line or make it a no-op on the AX23, so `nss-dwmac-up` stays the single owner.
   - `nss_diag.sh` is read-only diagnostics. `pbuf-governor.defaults` only drops a stale `scaling_governor=performance` option.
 
 ## 6. Hardware validation procedure (for Sply, after §5 is agreed)
