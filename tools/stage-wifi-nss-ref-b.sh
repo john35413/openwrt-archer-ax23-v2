@@ -71,5 +71,18 @@ c9e40764d7b014e623b59a6924990586a534ef90ca88abdd3d1ba76e5ec02872 0819-remoteproc
 e0d23b54915875b39257d3ff226b0278de45953ea18f1cf0f029ba847fc4d94d 0908-arm64-dts-qcom-ipq5018-ack-SMP2P-restarts-of-the-WCSS.patch
 EOF
 
+# 5. Firmware package: the .mbn names the wcss-sec root PD (q6_fw.mbn) and
+#    the ath11k_ahb M3 loader (m3_fw.mbn) request, as relative links to the
+#    .mdt headers (files-patches/0002). Applied to the pristine Makefile only;
+#    an already-patched Makefile is left as it is, anything else stops here.
+fwmk="$core/package/firmware/ath11k-firmware/Makefile"
+case "$(sha256sum "$fwmk" | cut -d' ' -f1)" in
+699464f4448b4f68a34f78713f236d08d5d58f440b24dd6f4178d7aeac27acac)
+	patch -p1 -d "$core" --no-backup-if-mismatch < "$here/files-patches/0002-ath11k-firmware-ipq5018-qcn6122-mbn-links.patch" ;;
+83cb4c2cdc15c21cb3e423ed613600edc823eaab028e6112e3f4bac60f0b214d) ;;
+*) echo "unexpected $fwmk: not patched" >&2; exit 1 ;;
+esac
+echo "83cb4c2cdc15c21cb3e423ed613600edc823eaab028e6112e3f4bac60f0b214d  $fwmk" | sha256sum -c -
+
 printf '%s\n' 'Staged strategy-B Wi-Fi NSS research source (compile only).'
 printf '%s\n' 'AX23 DTS unchanged: Q6 still on q6v5_mpd; not a runnable Wi-Fi NSS image.'

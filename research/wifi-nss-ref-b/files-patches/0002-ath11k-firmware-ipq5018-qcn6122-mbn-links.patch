@@ -1,0 +1,31 @@
+ath11k-firmware: add the .mbn links the strategy-B Q6 model requests
+
+Strategy B boots the IPQ5018 root PD with qcom_q6v5_wcss_sec, whose node in
+the reference ipq5018.dtsi has firmware-name "ath11k/IPQ5018/hw1.0/q6_fw.mbn",
+and ath11k_ahb loads the M3 image as "ath11k/<fw.dir>/m3_fw.mbn" for both
+IPQ5018 and QCN6122 (ATH11K_M3_MBN_FILE, m3_loader = ahb). The AX23 package
+installs only the split .mdt/.bNN images. qcom_mdt_load derives the segment
+names from the requested name (q6_fw.mbn -> q6_fw.b00 ...), so a relative
+link to the .mdt header is sufficient.
+
+Three relative symlinks, the same lines as the reference package
+(kuncy7/openwrt-nss-edma 13b4ecf). No firmware file is added or changed.
+Applied only by tools/stage-wifi-nss-ref-b.sh; the mpd-based images never
+request these names.
+
+--- a/package/firmware/ath11k-firmware/Makefile
++++ b/package/firmware/ath11k-firmware/Makefile
+@@ -80,10 +80,13 @@
+ 	$(INSTALL_DATA) \
+ 		$(BUILD_DIR)/$(ATH11K_LEGACY_FW_SUBDIR)/ath11k-firmware/IPQ5018_QCN6122_QCN6122/hw1.0/2.7.0.1/WLAN.HK.2.7.0.1-01744-QCAHKSWPL_SILICONZ-1/*.* \
+ 		$(1)/lib/firmware/ath11k/IPQ5018/hw1.0/
++	$(LN) ./m3_fw.mdt $(1)/lib/firmware/ath11k/IPQ5018/hw1.0/m3_fw.mbn
++	$(LN) ./q6_fw.mdt $(1)/lib/firmware/ath11k/IPQ5018/hw1.0/q6_fw.mbn
+ 	$(INSTALL_DIR) $(1)/lib/firmware/ath11k/QCN6122/hw1.0
+ 	$(INSTALL_DATA) \
+ 		$(BUILD_DIR)/$(ATH11K_LEGACY_FW_SUBDIR)/ath11k-firmware/IPQ5018_QCN6122_QCN6122/hw1.0/2.7.0.1/WLAN.HK.2.7.0.1-01744-QCAHKSWPL_SILICONZ-1/qcn6122/*.* \
+ 		$(1)/lib/firmware/ath11k/QCN6122/hw1.0/
++	$(LN) ./m3_fw.mdt $(1)/lib/firmware/ath11k/QCN6122/hw1.0/m3_fw.mbn
+ endef
+ 
+ define Package/ath11k-firmware-ipq6018/install

@@ -36,7 +36,7 @@
 ## 3. Image composition (to build only after approval)
 - **Tree:** `dec06-wifinss/core`, staged with strategy B, plus the ECM fragment from `configs/v081-wifi-nss-compile.fragment`.
 - **DTS:** candidate A (`dts-candidate/0001`), with the 48 MiB `wcss@4b000000` window and every reserved-memory node unchanged in total (60416 KiB). Variant B is the documented fallback, a separate image used only if A fails on a memory-assignment error.
-- **Firmware:** the existing package, plus two **links** only, the same as the reference package: `IPQ5018/hw1.0/{q6_fw.mbn→q6_fw.mdt, m3_fw.mbn→m3_fw.mdt}` and `QCN6122/hw1.0/m3_fw.mbn→m3_fw.mdt`. No firmware file is added, changed or redistributed.
+- **Firmware:** the existing package, plus three **links** only, the same as the reference package (`files-patches/0002`, applied by stage step 5): `IPQ5018/hw1.0/{q6_fw.mbn→q6_fw.mdt, m3_fw.mbn→m3_fw.mdt}` and `QCN6122/hw1.0/m3_fw.mbn→m3_fw.mdt`. No firmware file is added, changed or redistributed.
 - **Debug:** `CONFIG_PACKAGE_ATH_DEBUG=y`, so `debug_mask=0x61` (AHB|BOOT|QMI) logs each `mem seg type %d size %d` and `req mem_seg[...]`.
 - **Autoload:** ath11k and ath11k_ahb are **not** autoloaded. Their `modules.d` entry is moved aside in the RAM image's rootfs overlay, so the first boot reaches a shell with Wi-Fi idle.
 - **Defaults:**
