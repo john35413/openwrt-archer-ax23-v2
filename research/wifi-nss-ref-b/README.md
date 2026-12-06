@@ -1,5 +1,9 @@
 # AX23 v2 Wi-Fi NSS, strategy B: reference-based experimental line
 
+> **EXPERIMENTAL. TARGET COMPILED ONLY. NOT BOOT TESTED. NOT FLASHABLE.**
+> This branch is for technical review and collaboration. It is not a merge
+> candidate and produces no image. Do not build an image from it and flash a router.
+
 **Status:**
 - **Research, compile only.** No image here is meant to be flashed.
 - **AX23 DTS unchanged:** the AX23 device tree is not modified, so at runtime the Q6 would still boot on `qcom_q6v5_mpd`. A Wi-Fi NSS build of this line is therefore **not runnable** until the device-tree work in §5 is reviewed with Sply and gated on hardware.
@@ -139,3 +143,8 @@ The stage script also copies the reference `package/kernel/mac80211/files/`. The
 - **Unchanged:** the AX23 DTS. The modules therefore cannot boot the Q6 on an AX23 image as it stands (§5). No image built, nothing run.
 - **Evidence:** `outputs/dec06-unified-review/VERIFY-REFB.log` in the workspace; the build log is `/home/ax23build/dec06-wifinss/refb-build.log`.
 Build as a non-root user, with git `safe.directory` covering the tree and `feeds/*`. If the staging_dir was copied from another tree, relocate it first (see CONTINUATION.md, "host-tool contamination").
+
+## 8. Licensing and exclusions
+- **Licences:** the branch's own scripts and tests are GPL-2.0-only, like this repository (`LICENSE`). The ath11k ports modify files under ath11k's own licence (BSD-3-Clause-Clear, per their SPDX headers). `files-patches/0001` modifies the reference `qca-nss-pbuf.init`, which carries an ISC-style Linux Foundation notice; that notice is unchanged.
+- **Reference sources** (kuncy7/openwrt-nss-edma `13b4ecf`, its mac80211 package and 4 kernel patches) are not copied into this branch. The stage script fetches them from a pinned checkout and verifies them by sha256.
+- **Not included and not referenced by content:** NSS or ath11k firmware, BDF/board-2.bin, ART/caldata, or any other proprietary blob.

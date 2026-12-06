@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# EXPERIMENTAL - TARGET COMPILED ONLY - NOT BOOT TESTED - NOT FLASHABLE
 # Strategy B (experimental, compile/research only): stage the pinned kuncy7
 # Wi-Fi NSS ath11k stack on an AX23 OpenWrt tree, plus the AX23 ports.
 #
