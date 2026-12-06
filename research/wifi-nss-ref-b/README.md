@@ -130,4 +130,12 @@ make -C <core> target/linux/clean
 make -C <core> target/linux/compile package/kernel/mac80211/compile package/feeds/nss/qca-nss-drv/compile
 ```
 The stage script also copies the reference `package/kernel/mac80211/files/`. The first compile, on 2026-12-06 (research commit a8483fe), built every module and then failed packaging kmod-ath11k because that directory was missing; c4b3f89 fixes it.
+
+### 7.1 Result (2026-12-06 16:19, research commit c4b3f89): TARGET COMPILED, not run
+- **Modules:** mac80211, cfg80211, ath11k, ath11k_ahb and qca-nss-drv packaged; vermagic `6.18.55 SMP mod_unload aarch64` throughout.
+- **Symbols:** ath11k.ko has 277 undefined, all resolved by the kernel, qca-nss-drv or backports; ath11k_ahb.ko has 122, all resolved, including `qcom_scm_pas_set_wifi_power_mode`, `rproc_get_by_phandle` and `qcom_smem_state_*` from the reference kernel patches.
+- **Config:** `CPTCFG_ATH11K_NSS_SUPPORT`, `CPTCFG_ATH11K_NSS_MEM_PROFILE_256M`, `CPTCFG_MAC80211_NSS_SUPPORT`; qca-nss-drv `-DNSS_MEM_PROFILE_LOW`, 12.2.
+- **Present in compiled sources:** the 5 ports (vdev_free static, `bank_free(ab, desc_bank)`, the exact ring size, 6 `tx_ids_used` references, the `host_tx=` debugfs line); `host_tx_allocated`; `ATH11K_NSS_256M_TX_DESC_LIMIT 4096`; the runtime `mem_profile` table; `qcom,smp2p-feature-ssr-ack` in ipq5018.dtsi.
+- **Unchanged:** the AX23 DTS. The modules therefore cannot boot the Q6 on an AX23 image as it stands (§5). No image built, nothing run.
+- **Evidence:** `outputs/dec06-unified-review/VERIFY-REFB.log` in the workspace; the build log is `/home/ax23build/dec06-wifinss/refb-build.log`.
 Build as a non-root user, with git `safe.directory` covering the tree and `feeds/*`. If the staging_dir was copied from another tree, relocate it first (see CONTINUATION.md, "host-tool contamination").
