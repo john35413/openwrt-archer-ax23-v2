@@ -10,3 +10,9 @@ CONFIG_NSS_FIRMWARE_VERSION_12_2=y
 # CONFIG_NSS_FIRMWARE_VERSION_12_5 is not set
 CONFIG_NSS_MEM_PROFILE_LOW=y
 # CONFIG_NSS_MEM_PROFILE_MEDIUM is not set
+# ECM with the Wi-Fi NSS stack (2026-12-06). kmod-nf-conntrack-netlink selects
+# CONFIG_NF_CONNTRACK_EVENTS=y, which qca-nss-ecm needs; Sply's v0.8 has it too.
+# nss-tools-dwmac pulls in kmod-qca-nss-ecm, vlan-mgr, dwmac-nss and dsa-nss;
+# nss-dwmac-up stays the only ECM loader. Never combine ECM with SW flow offload.
+CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y
+CONFIG_PACKAGE_nss-tools-dwmac=y

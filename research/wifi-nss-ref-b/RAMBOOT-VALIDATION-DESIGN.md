@@ -1,0 +1,79 @@
+# Strategy B: first runtime validation, RAM boot only (DESIGN, not built)
+
+**Status:** design only. No image has been built. Nothing has been run on hardware, and no tester has been contacted.
+- Building the image, choosing a tester and every hardware step each need the owner's explicit approval first.
+- Evidence labels follow the repository convention: SOURCE REVIEWED / HOST TESTED / TARGET COMPILED / QEMU TESTED / HARDWARE VERIFIED.
+
+## 1. Entry gates (all offline, all must hold before an image is built)
+| gate | state 2026-12-06 | evidence |
+|---|---|---|
+| ath11k/cfg80211/mac80211/qca-nss-drv, ref kernel patches | TARGET COMPILED, 0 unresolved | `VERIFY-REFB-e4380d3.log` |
+| qca-nss-ecm + nf-conntrack-netlink + nss-tools-dwmac on the same tree | TARGET COMPILED, 0 unresolved | `outputs/dec08-sply/VERIFY-ECM.log` |
+| one ECM owner (nss-dwmac-up); pbuf init defers | HOST TESTED + packaged file checked | `tests/pbuf-ecm-owner.test.py`, VERIFY-ECM.log |
+| DTS candidate A compiles, gates and negative controls | HOST TESTED | `dts-candidate/`, `DTS-CANDIDATE-CHECK.log` |
+| SMP2P, spawn/stop/shutdown bits, reset GPIO, boot-args entry vs stock DTB | SOURCE REVIEWED against Sply's stock DTB | README §5 |
+| `.mbn` firmware links in the AX23 firmware package | **open**: candidate A needs `q6_fw.mbn`/`m3_fw.mbn` links; the AX23 package installs none | §3 |
+| debug build for QMI memory requests (`CONFIG_PACKAGE_ATH_DEBUG=y`) | **open**, not compiled | §3 |
+| tester with UART and a proven recovery path | **open**, Sply has no UART | §6 |
+
+## 2. Unknowns this test exists to measure (not assumed anywhere)
+1. **QSEE pre-check:** does `__qcom_scm_is_call_available(SIP PIL 0x17)` succeed on the AX23 TZ?
+   - If it fails, `ath11k_ahb` logs `failed to power up wifi: -95` for IPQ5018 before any SMC or spawn. That is a clean failure, and QCN6122 may still come up.
+   - The pre-check is **not** bypassed or patched out.
+2. **QMI target-memory requests per radio:** type and size for each segment, under firmware 01744 on AX23.
+   - Inference only: v0.8 radios carry no `memory-region`, so HOST_DDR is evidently not requested.
+3. **"qmi ignore invalid mem req type 10":**
+   - Both stacks drop an unknown type at the same place (`mem_seg_count = idx`), and QCN6122 works with it on v0.8.
+   - Confirm the same line, and only that line, under strategy B. What the type is stays unnamed.
+4. **SMEM item 507 without the UPD table:**
+   - The mpd driver writes a `userpd_boot_info` table after the boot-args; `wcss-sec` writes only `[u16 1][u16 len][bytes]`.
+   - The 18 reference boards run without it (source evidence). Whether 01744 on AX23 needs it is unknown.
+5. **Memory headroom with Wi-Fi NSS:**
+   - Reference EX511 reports about 20 MB available and 52 MB slab.
+   - AX23 v0.8 baseline: MemTotal 183008 kB, about 41.8–47.5 MB available.
+   - The projected strategy-B range (about 20–26 MiB available) is a projection, not a measurement.
+
+## 3. Image composition (to build only after approval)
+- **Tree:** `dec06-wifinss/core`, staged with strategy B, plus the ECM fragment from `configs/v081-wifi-nss-compile.fragment`.
+- **DTS:** candidate A (`dts-candidate/0001`), with the 48 MiB `wcss@4b000000` window and every reserved-memory node unchanged in total (60416 KiB). Variant B is the documented fallback, a separate image used only if A fails on a memory-assignment error.
+- **Firmware:** the existing package, plus two **links** only, the same as the reference package: `IPQ5018/hw1.0/{q6_fw.mbn→q6_fw.mdt, m3_fw.mbn→m3_fw.mdt}` and `QCN6122/hw1.0/m3_fw.mbn→m3_fw.mdt`. No firmware file is added, changed or redistributed.
+- **Debug:** `CONFIG_PACKAGE_ATH_DEBUG=y`, so `debug_mask=0x61` (AHB|BOOT|QMI) logs each `mem seg type %d size %d` and `req mem_seg[...]`.
+- **Autoload:** ath11k and ath11k_ahb are **not** autoloaded. Their `modules.d` entry is moved aside in the RAM image's rootfs overlay, so the first boot reaches a shell with Wi-Fi idle.
+- **Defaults:**
+  - `nss.general.wifi_offload=0` at first boot
+  - SW and HW flow offload off; ECM is started only by `nss-dwmac-up`
+- **Packaging:**
+  - an initramfs FIT
+  - then `tools/ramtest/make_ramtest_fit.sh <tree> <in.itb> <out.itb>`: the kernel is copied byte-identical, the fdt gets `read-only` on every NAND partition plus the marker `ax23,ram-test-read-only`
+  - then `validate_ramtest_fit.py` must pass
+- **Not built:** no sysupgrade, factory or other flashable image. The FIT is never written to flash.
+
+## 4. Procedure (stop at the first failure; capture everything at each step)
+Precondition: the tester has UART (1.8 V on JP1, 115200 8N1) and a TFTP server. The unit runs its normal NAND firmware and boots it unchanged after any power cycle.
+
+| step | action | pass | stop / capture on failure |
+|---|---|---|---|
+| 0 | Interrupt U-Boot, `tftpboot` the RAM FIT, `bootm`. Nothing is written. | kernel boots; `ax23-ramboot-check.sh` finds the marker and fails on any writable MTD partition; if it reports a UBI attach, stop `ubihealthd` first | power off: the unit reboots its NAND firmware |
+| 1 | Idle with Wi-Fi unloaded | wired NSS up (`line 1202`, LOW); reserved-memory as in DTS; `/proc/meminfo` and slabinfo recorded | any NSS firmware error |
+| 2 | `modprobe ath11k debug_mask=0x61`, then `modprobe ath11k_ahb` | root PD via wcss-sec; both user PDs spawn; both radios register | record the QSEE result (`-95` or not), every QMI mem seg type/size, `failed to assign qmi target memory`, `-110`, board-file errors |
+| 3 | Bring up the radios with offload off; one client per band | association and traffic; type-10 warning unchanged; no new warnings | record dmesg and the `ath11k` debugfs |
+| 4 | Memory gate: idle and loaded | MemAvailable stays above the 16 MiB harness floor under load; no allocation failures or OOM; `min_free_kbytes` unchanged | stop, record meminfo, buddyinfo and slabinfo |
+| 5 | `nss.general.wifi_offload=1` in the RAM rootfs only, reload Wi-Fi | NSS VAP interfaces created; `tx_resource_stats` `host_tx=inactive`; ECM counters rise for Wi-Fi flows | stop, then reboot to NAND |
+| 6 | Recovery: `simulate_fw_crash` assert ×5, VIF churn | both radios return each time; NSS node counts return to baseline; no oops | stop |
+| 7 | Only then: A/B against the user's normal image, same unit, `ax23-ab-client.py` | measurements only; no claim without repetitions | — |
+
+Every step ends with a power cycle back to NAND, unless the tester chooses to continue.
+
+## 5. Recovery and risk
+- **Persistent state:** none. The partitions are read-only in the DT, so the kernel refuses every write or erase with `-EROFS`, and UBI attaches only read-only. A power cycle returns to the unchanged NAND firmware.
+- **Hangs and crashes:** a hang, Q6 crash or watchdog reset has the same outcome as a power cycle.
+- **What the image cannot cover:** it does not protect against U-Boot environment edits typed by hand. The tester must not run `saveenv`, `nand`, `sf` or any `mtd` write command.
+- **No live QSEE or SCM experiments:** the test only observes the pre-check result.
+
+## 6. Tester options (none contacted; contacting anyone needs owner approval)
+- **erikeah:** AX23 v2 with a stock UART log. Best match: same board and same DTS.
+- **vram:** has UART and has extracted the OEM DTB. Board revision to be confirmed.
+- **Veraxis:**
+  - Owns an AX21 v5 with the same FCC ID (2BH7FAX53) and the same PCB family, and has TFTP RAM-boot experience with this project.
+  - The AX23 DTS compatible and LED/GPIO details differ, so either a board-matched DT is needed or that difference must be shown to be harmless first.
+- **Sply:** has no UART on his AX23. He can run the read-only steps of the steering and memory A/B on v0.8, but not this RAM boot.

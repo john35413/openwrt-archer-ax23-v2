@@ -106,11 +106,42 @@ The AX23 DTS must move from the mpd model to the reference model:
 - **BDF/M3 addresses:** kept exactly, as region starts inside the unchanged 48 MiB `wcss@4b000000` window (20 + 13 + 14 + 1 MiB). The reserved total is unchanged.
   - The QCN6122 region is 14 MiB at 0x4d100000, because the hardware-proven BDF is 0x4d100000. The B3000 layout (13 MiB at 0x4d200000) is not copied.
   - *Open:* the firmware's QMI target-memory sizes per radio have not been seen on AX23 hardware.
-- **boot-args, resolved (correction):** both the mpd driver and the reference wcss-sec driver write SMEM item 507 as `[u16 version=1][u16 len][len bytes]`. The AX23 cells `<0x2 0x4 0x2 0x1b 0x0 0x0>` therefore carry over verbatim. The earlier statement that they needed translating to the B3000 `<0x1 2 2 15>` form was wrong: B3000 simply has a different board configuration.
+- **boot-args:** the AX23 cells `<0x2 0x4 0x2 0x1b 0x0 0x0>` carry over verbatim. Each entry is (PCIe index, length 4, UPD id, reset GPIO).
+  - The stock DTB (Sply, 2026-12-06) has the same entry, preceded by `<0x1 0x4 0x3 0xf 0 0>` for PCIE0. That slot is unpopulated on AX23: Linux on AX23 claims neither GPIO15 nor GPIO27. It is **not** copied.
+  - The earlier B3000 `<0x1 2 2 15>` translation idea was wrong.
+- **SMEM item 507, correction (2026-12-06, SOURCE REVIEWED):** the two drivers do **not** write identical content.
+  - `q6v5_mpd` (`share_upd_info_to_q6`) writes `[u16 1][u16 len][boot-args]`, then `[u16 len]` and a `userpd_boot_info` table: type 2, pid, boot address and data size per user PD.
+  - `wcss-sec` writes only `[u16 1][u16 len][boot-args]`.
+  - The 18 reference boards boot without the table, but on other firmware builds. Whether 01744 on AX23 needs it is a runtime question (`RAMBOOT-VALIDATION-DESIGN.md` §2).
+- **Stock cross-check (Sply's stock DTB and boot log, SOURCE REVIEWED):**
+  - **Matches the candidate exactly:**
+    - SMP2P SMEM items 435/428, interrupt GIC 177, and mailbox bit 9
+    - root wdog GIC 291
+    - root in 0..3 and out 0/1
+    - UPD1 in 8/9/12/11, out 8/9/10
+    - UPD2 in 16/17/20/19, out 16/17/18
+    - glink GIC 179, mailbox 8
+  - **Stock differs, and is not copied:**
+    - stock uses 42 MiB in three remoteproc regions, with BDF at 0x4c000000/0x4cc00000 and caldata at BDF+0x20000
+    - stock fw `0x25017fff`, against `0x270206d0` (01744) in OpenWrt
+    - the stock per-PD sizes (IPQ5018 11 MiB, QCN6122 13 MiB) are at or below candidate A's (13 and 14 MiB), but they come from different firmware
+  - The 48 MiB window and the v0.8 hardware-proven addresses stay.
+  - Stock has `qseecom` (0x4a400000, 2 MiB) and `qcom,scm-ipq5018`, but the log starts at U-Boot (no TZ banner), so the QSEE pre-check stays unknown.
+- **QMI memory (SOURCE REVIEWED, both stacks):**
+  - **Unknown types:** an unknown request type (the AX23 `type 10` warning) is dropped at the same point in v0.8 (931) and in the reference (913), and QCN6122 works with it on v0.8.
+  - **BDF:** the reference takes it from the `q6-region` start and silently falls back to `hw_params.bdf_addr` if the request exceeds the region.
+  - **M3 dump:** the reference drops it if the request exceeds the `m3-dump` region; v0.8 assigns it unchecked.
+  - **HOST_DDR:** none needed. v0.8 wifi nodes carry no `memory-region` and work, so 01744 evidently requests no HOST_DDR. That is an inference, to be confirmed with `debug_mask=0x40`.
 - **SCM, partly resolved:** the same SMC (SIP PIL cmd 0x17, PAS id 0xD) has already run on AX23 hardware through `qcom_scm_internal_wifi_powerup` in the mpd driver.
   - 0192 adds an `is_call_available` pre-check, and that check is unverified on this TZ.
   - If the pre-check fails, the result is `-95`. The check is not bypassed.
-- **Firmware package:** the root PD requests `q6_fw.mbn`, so the AX23 ath11k-firmware package needs the reference `.mbn` links. This is not done here, and no firmware is redistributed.
+- **Firmware package:** the root PD requests `q6_fw.mbn`, so the AX23 ath11k-firmware package needs the reference `.mbn` links. The reference Makefile installs three symlinks: `IPQ5018/hw1.0/m3_fw.mbn` and `q6_fw.mbn` → the `.mdt` files, and `QCN6122/hw1.0/m3_fw.mbn` → `m3_fw.mdt`. The AX23 package installs none of them. This is not done here, and no firmware is redistributed.
+- **ECM on this tree, resolved (2026-12-06, TARGET COMPILED):** `CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y` selects `NF_CONNTRACK_EVENTS=y`, as on Sply's v0.8.
+  - qca-nss-ecm, vlan-mgr, dsa-nss, dwmac-nss and nss-tools-dwmac then compile together with the strategy-B Wi-Fi stack.
+  - 20 modules share one vermagic, with 0 unresolved symbols.
+  - `nss-dwmac-up` is the only ECM loader; the `qca-nss-ecm` init has no START line, and the pbuf init defers to `nss-dwmac-up`.
+  - Lines: `configs/v081-wifi-nss-compile.fragment`. Verifier: `tools/verify-ecm-stack.sh`.
+- **First runtime validation:** `RAMBOOT-VALIDATION-DESIGN.md`. It is RAM boot only, uses a read-only FIT, does not autoload ath11k, adds a QMI debug build, and needs owner approval for each step.
 - **Reference userspace packaged with kmod-ath11k (`files/`, staged as-is; source reviewed, not run).**
   - `qca-nss-pbuf.init` runs only when ath11k `nss_offload=1`. It writes the n2h/pbuf sysctls; on IPQ5018 at 256 MB these are `extra_pbuf_core0=800000`, `n2h_high_water_core0=16336`, `n2h_wifi_pool_buf=0` and `vm.percpu_pagelist_high_fraction=100`, the values the reference measured on a 256 MiB IPQ5018 + QCN6122 board.
   - **ECM ownership (resolved):** the reference `apply_sysctl` ran `/etc/init.d/qca-nss-ecm start` whenever `dev.nss.general.redirect` was 0. On the AX23, `nss-dwmac-up` owns ECM: it calls this init from `pbuf_tune` right after the arm, and loads ECM only later, after qca-nss-vlan, qca-nss-pppoe, qca-dsa-nss and the LAN bridge. So the reference init could start ECM early, through a second path. `files-patches/0001` skips that start when `/usr/sbin/nss-dwmac-up` is installed and logs it; other boards keep the reference behaviour, and the sysctls are unchanged. The stage script sha-checks the reference file and then applies the patch. Test: `tests/pbuf-ecm-owner.test.py` passes 3/3 cases under dash and busybox ash, and its negative control (the unpatched file) fails case 1. HOST TESTED.
