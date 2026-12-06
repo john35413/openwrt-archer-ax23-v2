@@ -102,6 +102,10 @@ The AX23 DTS must move from the mpd model to the reference model:
 - **BDF/M3 addresses:** replace `qcom,bdf-addr` (0x4c400000, 0x4d100000) and `qcom,m3-dump-addr` (0x4df00000) with `memory-region` + `memory-region-names` ("q6-region", "m3-region", "m3-dump") on reserved-memory nodes. **The AX23 region sizes are unknown.** GL-B3000 uses `q6-region-qcn6122-1@4d200000` size 0xd00000, which does not match the AX23 BDF address 0x4d100000. Do not copy the B3000 values.
 - **boot-args:** AX23 passes `<0x2 0x4 0x2 0x1b 0x0 0x0>` (q6v5_mpd v1 layout: PCIe index 2 = PCIE1, length 4, UPD 2, reset GPIO 27). The reference 0813 layout on B3000 is `<0x1 2 2 15>` (type, length, UPD ID, reset GPIO). The translation must be confirmed against the firmware's expectations, not inferred.
 - **SCM:** confirm that the AX23 QSEE implements the Wi-Fi power-mode call (0192 checks for it, and then the internal radio cannot be powered).
+- **Reference userspace packaged with kmod-ath11k (`files/`, staged as-is; source reviewed, not run).**
+  - `qca-nss-pbuf.init` runs only when ath11k `nss_offload=1`. It writes the n2h/pbuf sysctls; on IPQ5018 at 256 MB these are `extra_pbuf_core0=800000`, `n2h_high_water_core0=16336`, `n2h_wifi_pool_buf=0` and `vm.percpu_pagelist_high_fraction=100`, the values the reference measured on a 256 MiB IPQ5018 + QCN6122 board.
+  - **Hazard:** its `apply_sysctl` runs `/etc/init.d/qca-nss-ecm start` whenever `dev.nss.general.redirect` is 0, without checking whether SW flow offload is enabled. Before any image, gate this on the AX23 wired-NSS flow-ownership rule (no ECM together with SW flow offload) or confirm that `nss-dwmac.init` already guarantees it.
+  - `nss_diag.sh` is read-only diagnostics. `pbuf-governor.defaults` only drops a stale `scaling_governor=performance` option.
 
 ## 6. Hardware validation procedure (for Sply, after §5 is agreed)
 Use a unit with a known recovery path. RAM boot only, with the read-only DT approach used for earlier tests. Stop at the first failure.
@@ -125,4 +129,5 @@ sh tools/stage-wifi-nss-ref-b.sh <core> <ref>
 make -C <core> target/linux/clean
 make -C <core> target/linux/compile package/kernel/mac80211/compile package/feeds/nss/qca-nss-drv/compile
 ```
+The stage script also copies the reference `package/kernel/mac80211/files/`. The first compile, on 2026-12-06 (research commit a8483fe), built every module and then failed packaging kmod-ath11k because that directory was missing; c4b3f89 fixes it.
 Build as a non-root user, with git `safe.directory` covering the tree and `feeds/*`. If the staging_dir was copied from another tree, relocate it first (see CONTINUATION.md, "host-tool contamination").
