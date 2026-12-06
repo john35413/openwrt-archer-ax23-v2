@@ -22,7 +22,7 @@
 #
 # Plan file, one directive per line ('#' starts a comment):
 #   phase NAME                     start a phase (letters, digits, . _ -)
-#   rps DEV rx-N HEXMASK           e.g. rps wan rx-0 2
+#   rps DEV rx-N HEXMASK           e.g. rps wan rx-0 2 (mask 0..3; 0 = RPS off)
 #   irq NUM CPULIST NAME           e.g. irq 64 0 ce1   (NAME must match the
 #                                  /proc/interrupts action name of NUM)
 #   pcp FRACTION                   vm.percpu_pagelist_high_fraction: 0 (kernel
@@ -181,7 +181,7 @@ record_original() { # kind a b
 
 # ------------------------------------------------------------ plan parse ---
 valid_name() { case "$1" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
-valid_hexmask() { case "$1" in ''|*[!0-9a-fA-F]*) return 1 ;; esac; [ $((0x$1)) -gt 0 ] && [ $((0x$1)) -le 3 ]; }
+valid_hexmask() { case "$1" in ''|*[!0-9a-fA-F]*) return 1 ;; esac; [ $((0x$1)) -le 3 ]; }
 valid_cpulist() { case "$1" in 0|1|0-1|0,1) return 0 ;; esac; return 1; }
 
 # Validate the whole plan before anything is changed. Prints phase count.
@@ -200,7 +200,7 @@ check_plan() {
 			[ "$phases" -gt 0 ] || { err "line $line: directive before the first phase"; bad=1; }
 			[ $# = 4 ] && valid_name "$2" || { err "line $line: rps DEV rx-N HEXMASK"; bad=1; continue; }
 			case "$3" in rx-[0-9]|rx-[0-9][0-9]) ;; *) err "line $line: queue must be rx-N"; bad=1 ;; esac
-			valid_hexmask "$4" || { err "line $line: mask must be 1, 2 or 3"; bad=1; }
+			valid_hexmask "$4" || { err "line $line: mask must be 0, 1, 2 or 3 (0 = RPS off)"; bad=1; }
 			[ -w "$(path_of rps "$2" "$3")" ] || { err "line $line: $2/$3 has no writable rps_cpus"; bad=1; } ;;
 		irq)
 			[ "$phases" -gt 0 ] || { err "line $line: directive before the first phase"; bad=1; }

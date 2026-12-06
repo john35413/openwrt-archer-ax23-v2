@@ -201,7 +201,7 @@ class SteerAbTest(unittest.TestCase):
             with self.subTest(shell=sh):
                 r = self.run_tool(sh, "run", self.plan("phase X.1\nrps wan rx-0 4\nsysctl vm.x 1\n"), str(self.out), "--timed")
                 self.assertNotEqual(r.returncode, 0)
-                self.assertIn("mask must be 1, 2 or 3", r.stderr)
+                self.assertIn("mask must be 0, 1, 2 or 3", r.stderr)
                 self.assertIn("unknown directive 'sysctl'", r.stderr)
                 self.assert_restored()
 
@@ -312,6 +312,35 @@ exit 0
                 self.assert_restored()
                 self.assertIn(" vmstat nr_free_pages 7810", (out / "samples.txt").read_text())
                 self.assertIn("pcp vm x 0", (out / "baseline.snapshot").read_text())
+
+    def test_rps_off_mask_zero_applied_and_restored(self):
+        for sh in shells():
+            with self.subTest(shell=sh):
+                self.setUp()
+                r = self.run_tool(sh, "run", self.plan("phase A0.1\nphase R3.1\nrps br-lan rx-0 0\nphase A1.1\n"),
+                                  str(self.out), "--timed", "--seconds", "2", "--settle", "0")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("applied rps br-lan rx-0 = 0", r.stdout)
+                self.assert_restored()
+                self.tearDown()
+
+    def test_shipped_plans_run_against_v08_fixture(self):
+        """Every plan in research/steering-ab/plans must pass check_plan and restore cleanly."""
+        plans = sorted((ROOT / "research" / "steering-ab" / "plans").glob("*.plan"))
+        self.assertTrue(plans)
+        for sh in shells():
+            for plan in plans:
+                with self.subTest(shell=sh, plan=plan.name):
+                    self.setUp()
+                    r = self.run_tool(sh, "run", str(plan), str(self.out), "--timed", "--seconds", "1", "--settle", "0")
+                    self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr)
+                    names = [l.split()[1] for l in plan.read_text().splitlines() if l.startswith("phase ")]
+                    phases = [p.split() for p in (self.out / "phases.txt").read_text().splitlines()]
+                    self.assertEqual([p[0] for p in phases], names)
+                    self.assertTrue(all(p[1:] == ["1", "done"] for p in phases))
+                    self.assertEqual((self.out / "final.diff").read_text(), "")
+                    self.assert_restored()
+                    self.tearDown()
 
     def test_pcp_range_refused(self):
         for bad in ("5", "1001", "x1"):

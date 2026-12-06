@@ -86,7 +86,7 @@ The run aborts and restores if MemAvailable drops below `--min-avail-kb` (defaul
 5. Check `final.diff`: it must be empty. `status` must report no active run.
 
 ## 6. Tests
-- `tests/host/test_ax23_steer_ab.py`: 17 tests, each run under dash, busybox sh and bash `--posix`, against a fake `/proc` and `/sys`, a fake `uci` and a stub clock.
+- `tests/host/test_ax23_steer_ab.py`: 19 tests, each run under dash, busybox sh and bash `--posix`, against a fake `/proc` and `/sys`, a fake `uci` and a stub clock.
 - **Coverage:**
   - restore after a normal run, an abort, SIGTERM and a crash
   - NSS IRQ and name-mismatch refusal
@@ -97,7 +97,8 @@ The run aborts and restores if MemAvailable drops below `--min-avail-kb` (defaul
   - no `uci set` and no `/etc` writes
   - pcp range and restore
   - report verdicts
-- **Mutation controls** (2026-12-06, run in Debian WSL): no-op restore → 15 failures; NSS guard removed → 3; drift check disabled → 1.
+- **Mutation controls** (2026-12-06, run in Debian WSL): no-op restore → 24 failures; NSS guard removed → 3; drift check disabled → 1; mask 0 rejected again → 9.
+- **Shipped plans:** every file in `plans/` must run to completion against the v0.8 fixture and restore cleanly. That test was added after `329449f`, whose R3 line (`rps br-lan rx-0 0`) the harness rejected: mask 0 (RPS off) is now accepted.
 
 ## 7. Credit
 An earlier untracked prototype (`tools/ax23-rps-trial.sh` with its test, in the `research-v081-rps-trial` worktree) explored the same RPS trial idea; this harness generalises it and was written separately. The client tool `ax23-ab-client.py` and the snapshot tool come from the existing repository.
