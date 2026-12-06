@@ -79,5 +79,7 @@ Every step ends with a power cycle back to NAND, unless the tester chooses to co
 - **vram:** has UART and has extracted the OEM DTB. Board revision to be confirmed.
 - **Veraxis:**
   - Owns an AX21 v5 with the same FCC ID (2BH7FAX53) and the same PCB family, and has TFTP RAM-boot experience with this project.
-  - The AX23 DTS compatible and LED/GPIO details differ, so either a board-matched DT is needed or that difference must be shown to be harmless first.
+  - Correction (2026-12-06): his unit has run the AX23 DT from v0.2 to v0.8-beta (REPORTED), so no board-matched DT is needed for the wired or LED parts.
+  - The differences that do matter are the antennas and regulatory limits, his own TZ version, and the memory cost of an initramfs. `HANDOFF-RAMTEST.md` §4 covers them.
+  - 2026-12-06: the maintainer will build the image and coordinate with Veraxis (UART).
 - **Sply:** has no UART on his AX23. He can run the read-only steps of the steering and memory A/B on v0.8, but not this RAM boot.
