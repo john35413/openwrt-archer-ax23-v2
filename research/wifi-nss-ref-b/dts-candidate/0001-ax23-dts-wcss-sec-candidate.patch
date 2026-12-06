@@ -1,0 +1,101 @@
+--- a/ipq5018-archer-ax23-v2.dts
++++ b/ipq5018-archer-ax23-v2.dts
+@@ -61,7 +61,7 @@
+ #include "ipq5018.dtsi"
+ #include "ipq5018-ess.dtsi"
+ #include "ipq5018-nss.dtsi"
+-#include "ipq5018-qcn6122.dtsi"
++#include "ipq5018-qcn6122-wcss-sec.dtsi"
+ 
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/input.h>
+@@ -93,6 +93,30 @@
+ 		/delete-node/ tz_apps@4a400000;
+ 		/delete-node/ bootloader@4a800000;
+ 		/delete-node/ sbl@4aa00000;
++
++		/*
++		 * Wi-Fi NSS research candidate (NOT BOOT TESTED). The QMI-visible
++		 * addresses of the hardware-proven q6v5_mpd layout are kept: the
++		 * IPQ5018 BDF at 0x4c400000 (start of q6-region-ipq5018 from the
++		 * included dtsi), the QCN6122 BDF at 0x4d100000 and its M3 dump at
++		 * 0x4df00000. ath11k places a radio's BDF at the start of its
++		 * "q6-region", so the QCN6122 region starts at 0x4d100000. The
++		 * IPQ5018 M3 dump is not requested today (no qcom,m3-dump-addr), so
++		 * the reference's m3-dump-ipq5018@4d100000 is dropped rather than
++		 * moved. The regions tile 0x4b000000..0x4e000000 with no gap, which is
++		 * the same 48 MiB that wcss@4b000000 reserves today.
++		 */
++		/delete-node/ m3-dump-ipq5018@4d100000;
++
++		q6_region_qcn6122_1: q6-region-qcn6122-1@4d100000 {
++			reg = <0x0 0x4d100000 0x0 0xe00000>;
++			no-map;
++		};
++
++		m3_dump_qcn6122_1: m3-dump-qcn6122-1@4df00000 {
++			reg = <0x0 0x4df00000 0x0 0x100000>;
++			no-map;
++		};
+ 	};
+ 
+ 	keys {
+@@ -170,11 +194,10 @@
+ 	reg = <0x0 0x40000000 0x0 0x800000>;
+ };
+ 
+-/* Wired-only v0.8: do not register unused Wi-Fi offload handlers in nss-drv. */
+-&nss0 {
+-	/delete-property/ qcom,wlanredirect-enabled;
+-	/delete-property/ qcom,wlan-dataplane-offload-enabled;
+-};
++/*
++ * Wi-Fi NSS candidate: the wired-only image deletes the Wi-Fi offload
++ * properties of nss0 here. The candidate keeps them from ipq5018-nss.dtsi.
++ */
+ 
+ &crypto { status = "okay"; };
+ &cryptobam { status = "okay"; };
+@@ -355,26 +378,36 @@
+ 	};
+ };
+ 
++/*
++ * Root PD on qcom,ipq5018-wcss-sec-pil (ipq5018.dtsi). The boot-args are
++ * unchanged: q6v5_mpd (bootargs_version VERSION1) and wcss-sec (version 1)
++ * write the same SMEM item 507 layout, [u16 1][u16 6][6 bytes]:
++ * type 0x2, length 4, user PD 2, reset GPIO 27, two reserved bytes.
++ */
+ &q6v5_wcss {
+ 	boot-args = <0x2 0x4 0x2 0x1b 0x0 0x0>;
+ };
+ 
++/* IPQ5018 radio, user PD 1 (spawn bit 8 in the included dtsi). */
+ &wifi {
+ 	status = "okay";
+-	qcom,rproc = <&q6_wcss_pd1>;
++	qcom,rproc = <&q6v5_wcss>;
+ 	qcom,ath11k-calibration-variant = "TP-Link-Archer-AX23-v2";
+ 	qcom,ath11k-fw-memory-mode = <2>;
+-	qcom,bdf-addr = <0x4c400000>;
++	/* No m3-dump: IPQ5018 M3 dump stays unassigned, as on q6v5_mpd. */
++	memory-region = <&q6_region_ipq5018>, <&q6_region_ipq5018>;
++	memory-region-names = "q6-region", "m3-region";
+ };
+ 
++/* QCN6122 radio, user PD 2 (spawn bit 16 in the included dtsi). */
+ &wifi1 {
+ 	status = "okay";
+-	qcom,rproc = <&q6_wcss_pd2>;
+-	qcom,userpd-subsys-name = "q6v5_wcss_userpd2";
++	qcom,rproc = <&q6v5_wcss>;
+ 	qcom,ath11k-calibration-variant = "TP-Link-Archer-AX23-v2";
+ 	qcom,ath11k-fw-memory-mode = <2>;
+-	qcom,bdf-addr = <0x4d100000>;
+-	qcom,m3-dump-addr = <0x4df00000>;
++	/* Both M3 images load inside q6-region-ipq5018 (see the README). */
++	memory-region = <&q6_region_qcn6122_1>, <&q6_region_ipq5018>, <&m3_dump_qcn6122_1>;
++	memory-region-names = "q6-region", "m3-region", "m3-dump";
+ };
+ 
+ &blsp1_spi1 {
