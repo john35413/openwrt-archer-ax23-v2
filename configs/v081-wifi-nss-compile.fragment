@@ -1,0 +1,8 @@
+# Compile-only experiment on Sply 91ead84 + OpenWrt 98b1185.
+# Pinned reference: kuncy7/openwrt-nss-edma 13b4ecf, nss-packages dfbcb50.
+# Do not enable Wi-Fi offload in /etc/config/nss or produce a router image.
+CONFIG_PACKAGE_MAC80211_NSS_SUPPORT=y
+CONFIG_ATH11K_NSS_SUPPORT=y
+CONFIG_ATH11K_NSS_MEM_PROFILE_256M=y
+CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE=y
+CONFIG_PACKAGE_kmod-qca-nss-drv=y
