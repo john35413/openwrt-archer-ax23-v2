@@ -1,0 +1,18 @@
+From: AX23 v2 Wi-Fi NSS research line
+Subject: [PATCH] ath11k: nss: make ath11k_nss_vdev_free() static
+
+ath11k_nss_vdev_free() has no prototype and only local callers. With
+CONFIG_KERNEL_WERROR=y, as the AX23 build sets it, -Wmissing-prototypes
+stops the build. No functional change.
+---
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -1439,7 +1439,7 @@
+ 	return 0;
+ }
+ 
+-void ath11k_nss_vdev_free(struct ath11k_vif *arvif)
++static void ath11k_nss_vdev_free(struct ath11k_vif *arvif)
+ {
+ 	struct ath11k_base *ab = arvif->ar->ab;
+ 	nss_tx_status_t status;

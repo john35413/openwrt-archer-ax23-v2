@@ -1,0 +1,37 @@
+From: AX23 v2 Wi-Fi NSS research line
+Subject: [PATCH] ath11k: dump a TX msdu before handing it to the device
+
+Semantic port of AX23 0026 (ath11k 966) onto the reference TX path.
+
+The reference already increments num_tx_pending (and num_max_allowed)
+before ath11k_hal_srng_access_end() publishes the descriptor, which is
+the accounting half of 0026. The remaining half: with ATH11K_DBG_DP_TX
+enabled, ath11k_dp_tx() read skb->data after the descriptor became
+visible and after dma_map_single() gave the buffer to the device. A
+completion on another CPU can unmap and free the skb in that window, so
+the dump could read freed memory. Dump before the DMA mapping, while the
+CPU still owns the buffer. No change when the debug mask is off.
+---
+--- a/drivers/net/wireless/ath/ath11k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
+@@ -311,6 +311,9 @@
+ 	skb_cb->vif = arvif->vif;
+ 	skb_cb->ar = ar;
+ 
++	ath11k_dbg_dump(ab, ATH11K_DBG_DP_TX, NULL, "dp tx msdu: ",
++			skb->data, skb->len);
++
+ 	ti.paddr = dma_map_single(ab->dev, skb->data, skb->len, DMA_TO_DEVICE);
+ 	if (unlikely(dma_mapping_error(ab->dev, ti.paddr))) {
+ 		atomic_inc(&ab->soc_stats.tx_err.misc_fail);
+@@ -366,10 +369,6 @@
+ 	ath11k_dp_shadow_start_timer(ab, tcl_ring, &dp->tx_ring_timer[tcl_ring_id]);
+ 
+ 	spin_unlock_bh(&tcl_ring->lock);
+-
+-	ath11k_dbg_dump(ab, ATH11K_DBG_DP_TX, NULL, "dp tx msdu: ",
+-			skb->data, skb->len);
+-
+ 
+ 	return 0;
+ 

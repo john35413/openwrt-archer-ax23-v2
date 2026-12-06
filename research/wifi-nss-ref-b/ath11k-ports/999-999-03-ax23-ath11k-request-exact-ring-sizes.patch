@@ -1,0 +1,43 @@
+From: AX23 v2 Wi-Fi NSS research line
+Subject: [PATCH] ath11k: request exact ring sizes from the DMA allocator
+
+Port of AX23 ath11k 965 (in the hardware-run AX23 stack). Without an
+IOMMU, dma-direct allocates get_order(size) pages; the HAL_RING_BASE_ALIGN-1
+slack turns every power-of-two ring into a block twice as large (about
+0.9 MiB of physically contiguous memory per radio in FW memory mode 2).
+DMA allocations are at least page aligned, so request the exact size
+and refuse a base that does not meet HAL_RING_BASE_ALIGN. Ring geometry,
+entry counts and the base alignment the hardware sees are unchanged.
+The NSS ring description takes its entry counts from the srng, not from
+dp_srng.size, so it is unaffected.
+---
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -251,7 +251,11 @@
+ 	if (num_entries > max_entries)
+ 		num_entries = max_entries;
+ 
+-	ring->size = (num_entries * entry_sz) + HAL_RING_BASE_ALIGN - 1;
++	/*
++	 * DMA allocations are aligned to at least a page, so no alignment slack
++	 * is needed; slack would turn every 2^n-byte ring into a 2^(n+1) block.
++	 */
++	ring->size = num_entries * entry_sz;
+ 
+ 	if (ab->hw_params.alloc_cacheable_memory) {
+ 		/* Allocate the reo dst and tx completion rings from cacheable memory */
+@@ -277,6 +281,14 @@
+ 
+ 	if (!ring->vaddr_unaligned)
+ 		return -ENOMEM;
++
++	if (WARN_ON_ONCE(!IS_ALIGNED(ring->paddr_unaligned, HAL_RING_BASE_ALIGN) ||
++			 !IS_ALIGNED((unsigned long)ring->vaddr_unaligned,
++				     HAL_RING_BASE_ALIGN))) {
++		ring->cached = cached;
++		ath11k_dp_srng_cleanup(ab, ring);
++		return -EINVAL;
++	}
+ 
+ 	ring->vaddr = PTR_ALIGN(ring->vaddr_unaligned, HAL_RING_BASE_ALIGN);
+ 	ring->paddr = ring->paddr_unaligned + ((unsigned long)ring->vaddr -

@@ -1,0 +1,44 @@
+From: AX23 v2 Wi-Fi NSS research line
+Subject: [PATCH] ath11k: unwind descriptor banks and the WBM idle ring on DP setup failure
+
+Port of AX23 ath11k 963 and the first hunk of 964 (both in the
+hardware-run AX23 v0.7-4/v0.8 stack) onto the reference tree:
+
+- ath11k_dp_link_desc_bank_alloc() freed dp->link_desc_banks on failure
+  even when it was filling another caller's array (the monitor
+  descriptor banks); free the array that was being populated.
+- ath11k_dp_alloc() returned without releasing the WBM idle ring when
+  ath11k_dp_link_desc_setup() failed. Use the existing cleanup label;
+  the bank free there is idempotent (it clears vaddr_unaligned).
+
+The second hunk of AX23 964 (host TX status FIFOs) is not needed: the
+reference ath11k_dp_alloc() already frees them on its own error label.
+---
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -646,7 +646,6 @@
+ 					  int n_link_desc_bank,
+ 					  int last_bank_sz)
+ {
+-	struct ath11k_dp *dp = &ab->dp;
+ 	int i;
+ 	int ret = 0;
+ 	int desc_sz = DP_LINK_DESC_ALLOC_SIZE_THRESH;
+@@ -675,7 +674,7 @@
+ 	return 0;
+ 
+ err:
+-	ath11k_dp_link_desc_bank_free(ab, dp->link_desc_banks);
++	ath11k_dp_link_desc_bank_free(ab, desc_bank);
+ 
+ 	return ret;
+ }
+@@ -1193,7 +1192,7 @@
+ 					HAL_WBM_IDLE_LINK, srng, n_link_desc);
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to setup link desc: %d\n", ret);
+-		return ret;
++		goto fail_link_desc_cleanup;
+ 	}
+ 
+ 	ret = ath11k_dp_srng_common_setup(ab);
