@@ -43,7 +43,7 @@ INTERRUPTS = """           CPU0       CPU1
 """
 
 ORIGINAL_IRQ = {"45": "1", "64": "1", "65": "1", "66": "1", "72": "1", "73": "1", "79": "0", "80": "1"}
-ORIGINAL_RPS = {"wan": "0", "eth0": "0", "br-lan": "2", "phy1-ap0": "0"}
+ORIGINAL_RPS = {"wan": "0", "lan3": "0", "eth0": "0", "br-lan": "2", "phy1-ap0": "0"}  # lan3: routed L3 port (Sply, #10)
 
 
 class Fake:
