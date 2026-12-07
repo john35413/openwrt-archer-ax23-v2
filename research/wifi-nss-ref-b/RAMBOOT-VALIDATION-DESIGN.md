@@ -50,7 +50,7 @@
   - then `validate_ramtest_fit.py` must pass
   - then `check-refb-ramtest.py` A–D: FIT safety, the candidate-A DTB gate, the rootfs (no ath11k autoload, links, debug ath11k.ko, offload default, no flow offload default) and no flashable file under `bin/`
   - the whole sequence is `tools/ramtest/build-refb-ramtest.sh`, which refuses to run without `AX23_RAMTEST_BUILD_APPROVED`
-- **Not built:** no sysupgrade, factory or other flashable image. squashfs/ubifs are switched off, so the device recipe produces only the initramfs FIT, and the procedure stops if any `*sysupgrade*`/`*factory*` file appears. The FIT is never written to flash.
+- **Not built:** no sysupgrade, factory or other flashable image. squashfs/ubifs are switched off. Correction (2026-12-08, found by Sply): the AX23 v2 recipe still adds an `initramfs-factory.ubi` ARTIFACT whenever initramfs is enabled, so `ramtest-artifacts.sh` removes that recipe line in the disposable tree, removes the file if it appears anyway, and the procedure stops if any installable image (sysupgrade, factory, squashfs, ubifs, `.ubi`, `.img`, `.bin`, `.trx`, `.chk`) remains. The FIT is never written to flash.
 
 ## 4. Procedure (stop at the first failure; capture everything at each step)
 Precondition: the tester has UART (1.8 V on JP1, 115200 8N1) and a TFTP server. The unit runs its normal NAND firmware and boots it unchanged after any power cycle.

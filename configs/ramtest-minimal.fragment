@@ -1,0 +1,33 @@
+# RAM-test image only (build-refb-ramtest.sh): drop what the test does not use,
+# because the initramfs rootfs stays in RAM (tmpfs "shared") for the whole run.
+# Measured on the pinned tree (installed size of the packages that go with it):
+#   LuCI, uhttpd, liblucihttp, cgi-io, rpcd-mod-luci  at most about 2 MB
+#   ppp, ppp-mod-pppoe, odhcpd-ipv6only               about 0.3 MB
+# (kmod-ppp/pppoe/pppox stay selected by the target defaults: about 0.3 MB.)
+# Resolved with conf --olddefconfig on a copy of the pinned .config: 22 packages
+# go (178 -> 156 =y), nothing is added, every required package below stays =y.
+# Kept, and checked =y by the build script after defconfig: dropbear, wpad, iw,
+# ethtool, dnsmasq, firewall4, kmod-ath11k-ahb + firmware, NSS firmware/drivers,
+# ECM, nss-tools-dwmac, debugfs. Recovery needs no package (power cycle).
+# CONFIG_PACKAGE_luci is not set
+# CONFIG_PACKAGE_luci-light is not set
+# CONFIG_PACKAGE_luci-base is not set
+# CONFIG_PACKAGE_luci-app-firewall is not set
+# CONFIG_PACKAGE_luci-app-package-manager is not set
+# CONFIG_PACKAGE_luci-lib-uqr is not set
+# CONFIG_PACKAGE_luci-mod-admin-full is not set
+# CONFIG_PACKAGE_luci-mod-network is not set
+# CONFIG_PACKAGE_luci-mod-status is not set
+# CONFIG_PACKAGE_luci-mod-system is not set
+# CONFIG_PACKAGE_luci-proto-ipv6 is not set
+# CONFIG_PACKAGE_luci-proto-ppp is not set
+# CONFIG_PACKAGE_luci-theme-bootstrap is not set
+# CONFIG_PACKAGE_uhttpd is not set
+# CONFIG_PACKAGE_uhttpd-mod-ubus is not set
+# CONFIG_PACKAGE_rpcd-mod-luci is not set
+# CONFIG_PACKAGE_ppp is not set
+# CONFIG_PACKAGE_ppp-mod-pppoe is not set
+# CONFIG_PACKAGE_odhcpd-ipv6only is not set
+# CONFIG_PACKAGE_liblucihttp is not set
+# CONFIG_PACKAGE_liblucihttp-ucode is not set
+# CONFIG_PACKAGE_cgi-io is not set

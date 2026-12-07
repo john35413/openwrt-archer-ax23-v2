@@ -26,22 +26,27 @@
 ```sh
 git -C <core> rev-parse HEAD                     # 98b1185d...
 git -C <ref>  rev-parse HEAD                     # 13b4ecfd...
-git -C <research> rev-parse HEAD                 # 2da88c67...
+git -C <research> rev-parse HEAD                 # the commit with the initramfs-factory.ubi fix (2026-12-08) or later
 AX23_RAMTEST_BUILD_APPROVED='<your approval note>' \
   sh <research>/tools/ramtest/build-refb-ramtest.sh <core> <ref> <outdir>
 ```
 - The script refuses to run without the approval variable, refuses to run as root, and checks both pinned HEADs.
 - It then does the following, in order:
+  0. refuses if `<core>/bin` already holds an installable image from an earlier build (sysupgrade, factory, squashfs, ubifs, `.ubi`, `.img`, `.bin`, `.trx`, `.chk`). It lists them and deletes nothing: move them out of the tree first
   1. stages strategy B, including the `.mbn` links
   2. installs DTS **candidate A**, keeping the original as `*.pre-ramtest`
-  3. sets the config: Wi-Fi NSS, 12.2 LOW, ECM, `ATH_DEBUG=y`, **initramfs only** (squashfs, ubifs and ext4 off)
+  3. sets the config: Wi-Fi NSS, 12.2 LOW, ECM, `ATH_DEBUG=y`, **initramfs only** (squashfs, ubifs and ext4 off), plus `configs/ramtest-minimal.fragment` (no LuCI, uhttpd, PPP or odhcpd), and checks after `defconfig` that every required package is still `=y`
+     - then `ramtest-artifacts.sh prevent`: the AX23 v2 recipe in `ipq50xx.mk` sets `ARTIFACTS := initramfs-factory.ubi` whenever `CONFIG_TARGET_ROOTFS_INITRAMFS=y`, and `include/image.mk` builds ARTIFACTS whatever filesystems are enabled. That `.ubi` is the initramfs kernel wrapped for the NAND kernel volume, so it is installable. The step removes exactly those two lines in this tree (original kept as `ipq50xx.mk.pre-ramtest`; any other recipe shape is refused)
   4. adds a `files/` overlay that stops ath11k from autoloading
-  5. runs `make`, and refuses if any `*sysupgrade*` or `*factory*` file appears
+  5. runs `make`, then `ramtest-artifacts.sh postcheck`: if the prevented `*-tplink_archer-ax23-v2-initramfs-factory.ubi` appears anyway and is newer than the build start, it removes that one file and verifies it is gone (failure: exit 6); any other installable image anywhere under `bin/` is refused (exit 5). It also requires exactly one freshly built `initramfs-uImage.itb`
   6. runs `make_ramtest_fit.sh`, which copies the kernel byte-identical and marks every NAND partition `read-only`
-  7. runs `check-refb-ramtest.py`, which must print `RESULT: PASS`
+  7. runs `check-refb-ramtest.py`, which must print `RESULT: PASS`; its part D rejects the same installable patterns under `bin/`
   8. copies only `ax23-refb-ramtest.itb` and `SHA256SUMS`
-- **Audit before you run it:** the script appends to `<core>/.config` and writes `<core>/files/etc/modules.d/ath11k-ahb`. Use a disposable copy of the tree.
+- **Audit before you run it:** the script appends to `<core>/.config`, edits `ipq50xx.mk` (AX23 v2 ARTIFACTS only) and writes `<core>/files/etc/modules.d/ath11k-ahb`. Use a disposable copy of the tree.
 - **Keep the image small (memory gate M1, §5):** do not add LuCI or other packages to the RAM-test config.
+  - The minimal fragment drops 22 packages (178 → 156 `=y` on the pinned config), roughly 2 MB of rootfs, which stays in RAM as tmpfs. That alone does not guarantee M1: Veraxis's v0.8-beta initramfs had 31 MiB available with LuCI and both radios loaded. M1 is measured before ath11k loads, and its 37 MiB threshold is unchanged.
+  - Kept: dropbear, wpad-basic-mbedtls, iw, ethtool, dnsmasq, firewall4, kmod-ath11k-ahb and its firmware, NSS firmware and drivers, ECM, nss-tools-dwmac, debugfs. Recovery needs no package (power cycle).
+- **The only output** is `ax23-refb-ramtest.itb` (read-only partitions, RAM-test marker) with `SHA256SUMS` and the check log. Nothing in `bin/` is for distribution.
 
 ## 3. Required firmware links (added by stage step 5)
 | link | target |

@@ -15,15 +15,19 @@
 #   ref:  kuncy7/openwrt-nss-edma 13b4ecf
 #
 # What it does, in order (stops at the first failure):
+#   0. refuse if bin/ already holds an installable image (stale output)
 #   1. stage strategy B (tools/stage-wifi-nss-ref-b.sh, incl. the .mbn links)
 #   2. DTS candidate A into the tree (dts-candidate/make-candidate.sh a);
 #      the original AX23 DTS is kept as *.pre-ramtest
-#   3. config: compile fragment (Wi-Fi NSS, 12.2/LOW, ECM) + ATH_DEBUG,
-#      initramfs only: squashfs/ubifs off, so no sysupgrade/factory image
+#   3. config: compile fragment (Wi-Fi NSS, 12.2/LOW, ECM) + ATH_DEBUG
+#      + configs/ramtest-minimal.fragment (no LuCI/uhttpd/PPP/odhcpd),
+#      initramfs only: squashfs/ubifs off, so no sysupgrade/factory image;
+#      the AX23 v2 recipe's initramfs-factory.ubi ARTIFACT is removed in
+#      this tree (ramtest-artifacts.sh prevent; original kept *.pre-ramtest)
 #   4. rootfs overlay (files/): /etc/modules.d/ath11k-ahb without a module
 #      line, so ath11k is loaded by hand (modprobe ath11k debug_mask=0x61)
-#   5. make (initramfs FIT only), then refuse if any sysupgrade/factory file
-#      exists anywhere under bin/
+#   5. make (initramfs FIT only), then ramtest-artifacts.sh postcheck:
+#      refuse if any installable image exists anywhere under bin/
 #   6. tools/ramtest/make_ramtest_fit.sh: kernel byte-identical, all NAND
 #      partitions read-only, RAM-test marker; validate_ramtest_fit.py
 #   7. check-refb-ramtest.py: A (FIT), B (candidate-A DTB), C (rootfs), D (bin)
@@ -45,6 +49,9 @@ mkdir -p "$out"; log=$(realpath "$out")/build.log
 say() { printf '=== %s %s\n' "$(date -Is)" "$*" | tee -a "$log"; }
 say "approval reference: $AX23_RAMTEST_BUILD_APPROVED; research $(git -C "$top" rev-parse HEAD 2>/dev/null || echo unknown)"
 
+say "0. no stale installable image in bin/"
+pc=$(sh "$top/tools/ramtest/ramtest-artifacts.sh" precheck "$core/bin" 2>&1) || { printf '%s\n' "$pc" | tee -a "$log"; exit 5; }
+
 say "1. stage strategy B"
 sh "$top/tools/stage-wifi-nss-ref-b.sh" "$core" "$ref" >> "$log" 2>&1
 
@@ -58,6 +65,10 @@ cp "$tmp/cand/ipq5018-qcn6122-wcss-sec.dtsi" "$tmp/cand/ipq5018-archer-ax23-v2.d
 say "3. config: Wi-Fi NSS + ECM + ATH_DEBUG, initramfs only"
 cd "$core"
 cat "$top/configs/v081-wifi-nss-compile.fragment" >> .config
+for sym in $(sed -n 's/^# \(CONFIG_PACKAGE_[^ ]*\) is not set$/\1/p' "$top/configs/ramtest-minimal.fragment"); do
+	sed -i "/^$sym=/d; /^# $sym is not set\$/d" .config
+done
+grep '^# CONFIG_PACKAGE_.* is not set$' "$top/configs/ramtest-minimal.fragment" >> .config
 sed -i -e '/^CONFIG_PACKAGE_ATH_DEBUG[ =]/d' -e '/CONFIG_TARGET_ROOTFS_SQUASHFS[ =]/d' -e '/CONFIG_TARGET_ROOTFS_UBIFS[ =]/d' \
 	-e '/CONFIG_TARGET_ROOTFS_INITRAMFS[ =]/d' -e '/CONFIG_TARGET_ROOTFS_EXT4FS[ =]/d' .config
 cat >> .config <<'EOF'
@@ -69,20 +80,26 @@ CONFIG_TARGET_ROOTFS_INITRAMFS=y
 EOF
 make defconfig >> "$log" 2>&1
 for want in 'CONFIG_PACKAGE_ATH_DEBUG=y' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' '# CONFIG_TARGET_ROOTFS_SQUASHFS is not set' \
-	'CONFIG_PACKAGE_kmod-qca-nss-ecm=y' 'CONFIG_ATH11K_NSS_SUPPORT=y' 'CONFIG_NSS_FIRMWARE_VERSION_12_2=y' 'CONFIG_NSS_MEM_PROFILE_LOW=y'; do
+	'CONFIG_PACKAGE_kmod-qca-nss-ecm=y' 'CONFIG_ATH11K_NSS_SUPPORT=y' 'CONFIG_NSS_FIRMWARE_VERSION_12_2=y' 'CONFIG_NSS_MEM_PROFILE_LOW=y' \
+	'CONFIG_PACKAGE_dropbear=y' 'CONFIG_PACKAGE_wpad-basic-mbedtls=y' 'CONFIG_PACKAGE_iw=y' 'CONFIG_PACKAGE_ethtool=y' \
+	'CONFIG_PACKAGE_dnsmasq=y' 'CONFIG_PACKAGE_firewall4=y' 'CONFIG_PACKAGE_kmod-ath11k-ahb=y' \
+	'CONFIG_PACKAGE_ath11k-firmware-ipq5018-qcn6122=y' 'CONFIG_PACKAGE_nss-tools-dwmac=y' 'CONFIG_KERNEL_DEBUG_FS=y' \
+	'# CONFIG_PACKAGE_luci-base is not set' '# CONFIG_PACKAGE_uhttpd is not set'; do
 	grep -qxF "$want" .config || { say "config check failed: $want"; exit 3; }
 done
 if grep -qE '^CONFIG_TARGET_ROOTFS_(SQUASHFS|UBIFS|EXT4FS)=y' .config; then say "a rootfs filesystem is enabled: refusing"; exit 3; fi
+sh "$top/tools/ramtest/ramtest-artifacts.sh" prevent "$core" >> "$log" 2>&1 || { say "AX23 initramfs-factory.ubi recipe not as expected: refusing"; exit 3; }
 
 say "4. rootfs overlay: no ath11k autoload"
 mkdir -p files/etc/modules.d
 printf '%s\n' '# RAM test: ath11k_ahb is loaded by hand (modprobe ath11k debug_mask=0x61; modprobe ath11k_ahb)' > files/etc/modules.d/ath11k-ahb
 
 say "5. build (initramfs FIT only)"
+touch "$tmp/stamp"
 make -j"$(nproc)" >> "$log" 2>&1 || make -j1 V=s >> "$log" 2>&1
-bad=$(find bin -type f \( -name '*sysupgrade*' -o -name '*factory*' \) | head -5)
-[ -z "$bad" ] || { say "flashable image produced, refusing: $bad"; exit 5; }
-init=$(ls bin/targets/qualcommax/ipq50xx/*tplink_archer-ax23-v2-initramfs-uImage.itb)
+sh "$top/tools/ramtest/ramtest-artifacts.sh" postcheck bin "$tmp/stamp" >> "$log" 2>&1 || { say "installable image produced or not removable, refusing"; exit 5; }
+init=$(find bin/targets/qualcommax/ipq50xx -maxdepth 1 -name '*tplink_archer-ax23-v2-initramfs-uImage.itb' -newer "$tmp/stamp")
+[ "$(printf '%s\n' "$init" | grep -c .)" = 1 ] || { say "no single freshly built initramfs FIT: $init"; exit 5; }
 
 say "6. RAM-test FIT"
 bash "$top/tools/ramtest/make_ramtest_fit.sh" "$core" "$init" "$tmp/ax23-refb-ramtest.itb" >> "$log" 2>&1

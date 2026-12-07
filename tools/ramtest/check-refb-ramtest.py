@@ -18,8 +18,10 @@ Exit 0 only if every check passes:
      resolve to .mdt files beside them; ath11k.ko carries the QMI
      memory-request debug strings (ATH_DEBUG build); the NSS defaults keep
      nss.general.wifi_offload=0 and no firewall default enables flow offload.
-  D. --bin (the build's bin/targets directory): no sysupgrade or factory
-     image exists, i.e. nothing flashable was produced.
+  D. --bin (the build's bin directory): no installable image exists
+     (sysupgrade, factory, squashfs, ubifs, .ubi, .img, .bin, .trx, .chk;
+     INSTALLABLE, kept equal to ramtest-artifacts.sh), i.e. nothing
+     flashable was produced or left behind.
 """
 import argparse
 import re
@@ -32,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 CANDIDATE_CHECK = HERE.parents[1] / "research" / "wifi-nss-ref-b" / "dts-candidate" / "check-candidate.py"
 DEBUG_STRINGS = (b"mem seg type %d size %d", b"req mem_seg[%d] %pad %u %u")
 LINKS = ("IPQ5018/hw1.0/q6_fw.mbn", "IPQ5018/hw1.0/m3_fw.mbn", "QCN6122/hw1.0/m3_fw.mbn")
+INSTALLABLE = r"(sysupgrade|factory|squashfs|ubifs|\.ubi$|\.ubifs$|\.img$|\.img\.gz$|\.bin$|\.trx$|\.chk$)"
 FAIL = []
 
 
@@ -154,7 +157,7 @@ def part_c(root):
 
 def part_d(bindir):
     found = [str(p) for p in Path(bindir).rglob("*") if p.is_file()
-             and re.search(r"(sysupgrade|factory)", p.name)]
+             and re.search(INSTALLABLE, p.name)]
     check(not found, f"D. no flashable image in {bindir} ({found or 'none'})")
 
 
