@@ -69,6 +69,11 @@ for sym in $(sed -n 's/^# \(CONFIG_PACKAGE_[^ ]*\) is not set$/\1/p' "$top/confi
 	sed -i "/^$sym=/d; /^# $sym is not set\$/d" .config
 done
 grep '^# CONFIG_PACKAGE_.* is not set$' "$top/configs/ramtest-minimal.fragment" >> .config
+# ...and every other LuCI/uhttpd package a full seed selects (luci-ssl, luci-app-nss, i18n, ...)
+for sym in $(sed -n 's/^\(CONFIG_PACKAGE_\(luci\|uhttpd\)[^=]*\)=[ym]$/\1/p' .config); do
+	sed -i "/^$sym=/d" .config
+	echo "# $sym is not set" >> .config
+done
 sed -i -e '/^CONFIG_PACKAGE_ATH_DEBUG[ =]/d' -e '/CONFIG_TARGET_ROOTFS_SQUASHFS[ =]/d' -e '/CONFIG_TARGET_ROOTFS_UBIFS[ =]/d' \
 	-e '/CONFIG_TARGET_ROOTFS_INITRAMFS[ =]/d' -e '/CONFIG_TARGET_ROOTFS_EXT4FS[ =]/d' .config
 cat >> .config <<'EOF'
@@ -87,6 +92,7 @@ for want in 'CONFIG_PACKAGE_ATH_DEBUG=y' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' '# C
 	'# CONFIG_PACKAGE_luci-base is not set' '# CONFIG_PACKAGE_uhttpd is not set'; do
 	grep -qxF "$want" .config || { say "config check failed: $want"; exit 3; }
 done
+if grep -qE '^CONFIG_PACKAGE_(luci|uhttpd)[^=]*=[ym]$' .config; then say "LuCI/uhttpd still selected after defconfig: refusing"; grep -E '^CONFIG_PACKAGE_(luci|uhttpd)[^=]*=[ym]$' .config | tee -a "$log"; exit 3; fi
 if grep -qE '^CONFIG_TARGET_ROOTFS_(SQUASHFS|UBIFS|EXT4FS)=y' .config; then say "a rootfs filesystem is enabled: refusing"; exit 3; fi
 sh "$top/tools/ramtest/ramtest-artifacts.sh" prevent "$core" >> "$log" 2>&1 || { say "AX23 initramfs-factory.ubi recipe not as expected: refusing"; exit 3; }
 

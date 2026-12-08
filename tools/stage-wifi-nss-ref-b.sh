@@ -84,5 +84,18 @@ case "$(sha256sum "$fwmk" | cut -d' ' -f1)" in
 esac
 echo "83cb4c2cdc15c21cb3e423ed613600edc823eaab028e6112e3f4bac60f0b214d  $fwmk" | sha256sum -c -
 
+# 6. The switch re-arm modules nss-tools-dwmac depends on for ipq50xx
+#    (+kmod-qca8337-nss, +kmod-rtl8367s-nss). Neither the port, core 98b1185
+#    nor any feed has them; without them OpenWrt only warns that the
+#    dependency "does not exist" and builds nss-tools-dwmac without them.
+#    Exactly these two directories, from the pinned ref commit (git tree
+#    hashes checked, exported from HEAD, not from the worktree).
+for p in qca8337-nss:02a7d49d825d75603caafa50bf80ddd2fc10bb2e rtl8367s-nss:73eb176c58df2595341c6a68bcfb4f045200addc; do
+	name=${p%%:*}
+	test "$(git -C "$ref" rev-parse "HEAD:package/kernel/$name")" = "${p#*:}"
+	rm -rf "$core/package/kernel/$name"
+	git -C "$ref" archive HEAD "package/kernel/$name" | tar -x -C "$core"
+done
+
 printf '%s\n' 'Staged strategy-B Wi-Fi NSS research source (compile only).'
 printf '%s\n' 'AX23 DTS unchanged: Q6 still on q6v5_mpd; not a runnable Wi-Fi NSS image.'

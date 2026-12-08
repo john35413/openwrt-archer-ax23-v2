@@ -40,7 +40,7 @@ def section(text):
 
 
 stage = STAGE.read_text()
-step5 = stage[stage.index("# 5. Firmware package"):stage.index("printf '%s\\n' 'Staged strategy-B")]
+step5 = stage[stage.index("# 5. Firmware package"):stage.index("# 6. The switch re-arm modules")]
 pristine_sha, patched_sha = re.findall(r"^([0-9a-f]{64})\)", step5, re.M)
 pristine = Path(os.environ["FW_MAKEFILE"])
 ref = Path(os.environ["FW_MAKEFILE_REF"])

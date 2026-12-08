@@ -31,3 +31,5 @@
 # CONFIG_PACKAGE_liblucihttp is not set
 # CONFIG_PACKAGE_liblucihttp-ucode is not set
 # CONFIG_PACKAGE_cgi-io is not set
+# CONFIG_PACKAGE_luci-ssl is not set
+# CONFIG_PACKAGE_luci-app-nss is not set
