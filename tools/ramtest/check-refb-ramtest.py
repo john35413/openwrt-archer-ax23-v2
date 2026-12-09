@@ -15,8 +15,9 @@ Exit 0 only if every check passes:
      window, reserved total unchanged when --baseline-dts is given).
   C. --rootfs (the image's staged root): the Stage 4a manual UCI overlay is
      present after NSS defaults, the installed nss service has its manual gate,
-     configured radios/APs are quarantined, ath11k/ath11k_ahb/ath11k_pci are
-     loadable modules but are neither built in nor autoloaded from modules.d,
+     configured radios/APs are quarantined, ath11k and ath11k_ahb are each
+     present exactly once as modules, ath11k_pci is optional but unique, and
+     none of the three is built in or autoloaded from modules.d,
      modules-boot.d or an early-userspace/hotplug/udev MODALIAS module-loader
      hook (excluding the separately gate-checked NSS init service); firmware links
      and ATH_DEBUG strings are valid; Wi-Fi offload and firewall software flow
@@ -185,9 +186,13 @@ def ath11k_load_safety(root):
                 builtins.append(f"{f.relative_to(root)}: {line.strip()}")
     check(not builtins, f"C. ath11k core/AHB/PCI are not built into the kernel ({builtins or 'none'})")
 
-    for module in modules:
+    # AX23 uses AHB for both radios. PCI is optional, but if packaged it must
+    # still be unique and must never be built in or loaded before M1.
+    for module in ("ath11k", "ath11k_ahb"):
         found = list(root.glob(f"lib/modules/*/{module}.ko"))
         check(len(found) == 1, f"C. {module}.ko is present as a loadable module (found {len(found)})")
+    pci = list(root.glob("lib/modules/*/ath11k_pci.ko"))
+    check(len(pci) <= 1, f"C. optional ath11k_pci.ko is absent or unique (found {len(pci)})")
 
     init = root / "etc/init.d/nss"
     body = ""

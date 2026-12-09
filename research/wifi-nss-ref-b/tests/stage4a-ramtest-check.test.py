@@ -35,7 +35,7 @@ class Stage4aRootfsGateTests(unittest.TestCase):
         overlay = OVERLAY.read_text() if manual is None else manual
         (root / "etc/uci-defaults/zz-stage4a-manual").write_text(overlay)
         (root / "lib/modules/6.18.55/modules.builtin").write_text("")
-        for module in ("ath11k", "ath11k_ahb", "ath11k_pci"):
+        for module in ("ath11k", "ath11k_ahb"):
             (root / f"lib/modules/6.18.55/{module}.ko").write_bytes(b"mock module")
         service = NSS_INIT.read_text() if init is None else init
         (root / "etc/init.d/nss").write_text(service)
@@ -48,7 +48,7 @@ class Stage4aRootfsGateTests(unittest.TestCase):
             checker.ath11k_early_userspace_load_safety(root)
         return list(checker.FAIL)
 
-    def test_valid_manual_ramtest_rootfs_passes(self):
+    def test_valid_ax23_without_pci_module_passes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.make_root(root)
@@ -77,12 +77,55 @@ class Stage4aRootfsGateTests(unittest.TestCase):
             )
             self.assertTrue(any("not built into" in f for f in self.check_root(root)))
 
-    def test_missing_pci_module_fails(self):
+    def test_optional_pci_module_passes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.make_root(root)
-            (root / "lib/modules/6.18.55/ath11k_pci.ko").unlink()
-            self.assertTrue(any("ath11k_pci.ko is present" in f for f in self.check_root(root)))
+            (root / "lib/modules/6.18.55/ath11k_pci.ko").write_bytes(b"optional PCI module")
+            self.assertEqual([], self.check_root(root))
+
+    def test_missing_mandatory_ahb_module_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_root(root)
+            (root / "lib/modules/6.18.55/ath11k_ahb.ko").unlink()
+            self.assertTrue(any("ath11k_ahb.ko is present" in f for f in self.check_root(root)))
+
+    def test_missing_mandatory_core_module_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_root(root)
+            (root / "lib/modules/6.18.55/ath11k.ko").unlink()
+            self.assertTrue(any("C. ath11k.ko is present" in f for f in self.check_root(root)))
+
+    def test_duplicate_optional_pci_module_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for version in ("6.18.55", "6.18.55-extra"):
+                (root / f"lib/modules/{version}").mkdir(parents=True, exist_ok=True)
+            self.make_root(root)
+            for version in ("6.18.55", "6.18.55-extra"):
+                (root / f"lib/modules/{version}/ath11k_pci.ko").write_bytes(b"duplicate PCI")
+            self.assertTrue(any("optional ath11k_pci.ko is absent or unique" in f
+                                for f in self.check_root(root)))
+
+    def test_duplicate_mandatory_core_module_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_root(root)
+            extra = root / "lib/modules/6.18.55-extra"
+            extra.mkdir()
+            (extra / "ath11k.ko").write_bytes(b"duplicate core")
+            self.assertTrue(any("C. ath11k.ko is present" in f for f in self.check_root(root)))
+
+    def test_ath11k_pci_builtin_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_root(root)
+            (root / "lib/modules/6.18.55/modules.builtin").write_text(
+                "drivers/net/wireless/ath/ath11k/ath11k_pci.ko\n"
+            )
+            self.assertTrue(any("not built into" in f for f in self.check_root(root)))
 
     def test_missing_manual_overlay_fails(self):
         with tempfile.TemporaryDirectory() as td:

@@ -118,7 +118,6 @@ def rootfs(base, **broken):
                 (d / f"{f}.mbn").symlink_to(f"./{f}.mdt")
     shutil.copy(NODBG_KO if broken.get("nodebug") else DBG_KO, mods / "ath11k.ko")
     (mods / "ath11k_ahb.ko").write_bytes(b"mock module")
-    (mods / "ath11k_pci.ko").write_bytes(b"mock module")
     ax23 = AX23_DEFAULTS.read_text()
     if broken.get("offload"):
         ax23 = ax23.replace("wifi_offload='0'", "wifi_offload='1'")
