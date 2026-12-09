@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Stage 4a diagnostic RAM-test image only; never install in a NAND image.
+# OpenWrt's START=10 boot service runs UCI defaults after kmodloader and before
+# the START=19 NSS service. It commits these changes to the initramfs overlay,
+# which is volatile across reset. Do not run this overlay in an installed image.
+set -eu
+
+uci -q set nss.general.manual_activation='1'
+uci -q set nss.general.wifi_autoload='0'
+uci -q set nss.general.wifi_offload='0'
+
+# Keep both radios and any AP sections disabled before netifd starts, even if a
+# wireless config is supplied in the RAM-test rootfs. A missing config means
+# there is nothing to quarantine; a parse or update error makes this script fail.
+if ! wireless="$(uci -q show wireless 2>/dev/null)"; then
+	[ ! -e /etc/config/wireless ] && exit 0
+	exit 1
+fi
+printf '%s\n' "$wireless" | while IFS= read -r line; do
+	case "$line" in
+		wireless.*=wifi-device|wireless.*=wifi-iface)
+			section=${line#wireless.}
+			section=${section%%=*}
+			uci -q set "wireless.$section.disabled=1" || exit 1
+			;;
+	esac
+done
+exit 0

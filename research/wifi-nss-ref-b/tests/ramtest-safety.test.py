@@ -15,7 +15,7 @@ research output, none of which is in this repository:
 Checks:
   1. make_ramtest_fit.sh + validate_ramtest_fit.py accept a candidate-A FIT;
      check-refb-ramtest.py passes A-D on it with a good rootfs and bin dir;
-  2. every safety property fails the gate when broken (13 negative controls);
+  2. every safety property fails the gate when broken (22 negative controls);
   3. build-refb-ramtest.sh refuses without the approval variable and changes nothing;
   4. ax23-ramboot-check.sh (on-device) fails a writable partition in a
      marked RAM-test DT and passes an all-read-only one (fake sysfs).
@@ -93,11 +93,22 @@ def dtb_edit(work, name, src_dtb, fn):
 def rootfs(base, **broken):
     root = base / "root"
     (root / "etc/modules.d").mkdir(parents=True)
+    (root / "etc/modules-boot.d").mkdir(parents=True)
     (root / "etc/uci-defaults").mkdir(parents=True)
     (root / "etc/config").mkdir(parents=True)
-    line = "ath11k_ahb\n" if broken.get("autoload") else "# RAM test: loaded by hand\n"
+    module = broken.get("autoload_module", "ath11k_ahb")
+    line = f"{module}\n" if broken.get("autoload") else "# RAM test: loaded by hand\n"
     (root / "etc/modules.d/ath11k-ahb").write_text(line)
+    if broken.get("rc_local"):
+        (root / "etc/rc.local").write_text("/sbin/modprobe ath11k\n")
+    if broken.get("bootautoload"):
+        (root / "etc/modules-boot.d/ath11k-pci").write_text("ath11k_pci\n")
     (root / "etc/modules.d/mac80211").write_text("mac80211\n")
+    mods = root / "lib/modules/6.18.55"
+    mods.mkdir(parents=True)
+    (mods / "modules.builtin").write_text(
+        "drivers/net/wireless/ath/ath11k/ath11k_pci.ko\n" if broken.get("builtin") else ""
+    )
     for chip, files in (("IPQ5018", ("q6_fw", "m3_fw")), ("QCN6122", ("m3_fw",))):
         d = root / "lib/firmware/ath11k" / chip / "hw1.0"
         d.mkdir(parents=True)
@@ -105,18 +116,33 @@ def rootfs(base, **broken):
             (d / f"{f}.mdt").write_bytes(b"dummy header, not firmware")
             if not (broken.get("nolink") and chip == "QCN6122"):
                 (d / f"{f}.mbn").symlink_to(f"./{f}.mdt")
-    mods = root / "lib/modules/6.18.55"
-    mods.mkdir(parents=True)
     shutil.copy(NODBG_KO if broken.get("nodebug") else DBG_KO, mods / "ath11k.ko")
+    (mods / "ath11k_ahb.ko").write_bytes(b"mock module")
+    (mods / "ath11k_pci.ko").write_bytes(b"mock module")
     ax23 = AX23_DEFAULTS.read_text()
     if broken.get("offload"):
         ax23 = ax23.replace("wifi_offload='0'", "wifi_offload='1'")
     if not broken.get("no98z"):
         (root / "etc/uci-defaults/98z-ax23-v08-nss-defaults").write_text(ax23)
+    (root / "etc/uci-defaults/98-nss-offload").write_text(
+        (TOP / "package/nss/nss-tools/files/nss-offload.defaults").read_text()
+    )
     topo = NSS_DEFAULTS.read_text()
     if broken.get("unguarded"):
         topo += "\nuci set nss.general.wifi_offload='1'\n"
     (root / "etc/uci-defaults/99-nss-topology").write_text(topo)
+    if not broken.get("no_manual"):
+        manual = (TOP / "tools/ramtest/overlays/stage4a/zz-stage4a-manual").read_text()
+        if broken.get("manual_off"):
+            manual = manual.replace("manual_activation='1'", "manual_activation='0'")
+        if broken.get("no_quarantine"):
+            manual = manual.replace('uci -q set "wireless.$section.disabled=1"', "# quarantine removed")
+        (root / "etc/uci-defaults/zz-stage4a-manual").write_text(manual)
+    init = (TOP / "package/nss/nss-tools/files/nss-dwmac.init").read_text()
+    if broken.get("no_service_gate"):
+        init = init.replace("if manual_activation_enabled; then", "if manual_activation_gate_removed; then", 1)
+    (root / "etc/init.d").mkdir(parents=True)
+    (root / "etc/init.d/nss").write_text(init)
     fw = "config defaults\n\toption input 'REJECT'\n" + ("\toption flow_offloading '1'\n" if broken.get("flow") else "")
     (root / "etc/config/firewall").write_text(fw)
     return root
@@ -180,7 +206,16 @@ with tempfile.TemporaryDirectory() as d:
         run(["bash", RT / "make_ramtest_fit.sh", TREE, o, rt])
         neg(tag, "B.", gate(w, o, rt))
     # C: rootfs properties
-    for tag, kw in (("ath11k autoloaded", {"autoload": 1}), ("QCN6122 m3_fw.mbn link missing", {"nolink": 1}),
+    for tag, kw in (("ath11k_ahb autoloaded", {"autoload": 1}),
+                    ("ath11k core autoloaded", {"autoload": 1, "autoload_module": "ath11k"}),
+                    ("ath11k_pci autoloaded from modules-boot.d", {"bootautoload": 1}),
+                    ("ath11k PCI built in", {"builtin": 1}),
+                    ("manual Stage 4a overlay missing", {"no_manual": 1}),
+                    ("manual Stage 4a option disabled", {"manual_off": 1}),
+                    ("manual wireless quarantine missing", {"no_quarantine": 1}),
+                    ("NSS service manual gate missing", {"no_service_gate": 1}),
+                    ("rc.local loads ath11k", {"rc_local": 1}),
+                    ("QCN6122 m3_fw.mbn link missing", {"nolink": 1}),
                     ("non-debug ath11k.ko", {"nodebug": 1}), ("AX23 default sets wifi_offload=1", {"offload": 1}),
                     ("no AX23 wifi_offload default", {"no98z": 1}),
                     ("later unguarded wifi_offload=1", {"unguarded": 1}),

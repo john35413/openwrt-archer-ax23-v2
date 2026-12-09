@@ -24,8 +24,9 @@
 #      initramfs only: squashfs/ubifs off, so no sysupgrade/factory image;
 #      the AX23 v2 recipe's initramfs-factory.ubi ARTIFACT is removed in
 #      this tree (ramtest-artifacts.sh prevent; original kept *.pre-ramtest)
-#   4. rootfs overlay (files/): /etc/modules.d/ath11k-ahb without a module
-#      line, so ath11k is loaded by hand (modprobe ath11k debug_mask=0x61)
+#   4. rootfs overlays (files/): /etc/modules.d/ath11k-ahb without a module
+#      line, plus /etc/uci-defaults/zz-stage4a-manual to gate NSS startup,
+#      suppress its ath11k fallback, and disable all configured radios/APs
 #   5. make (initramfs FIT only), then ramtest-artifacts.sh postcheck:
 #      refuse if any installable image exists anywhere under bin/
 #   6. tools/ramtest/make_ramtest_fit.sh: kernel byte-identical, all NAND
@@ -96,9 +97,10 @@ if grep -qE '^CONFIG_PACKAGE_(luci|uhttpd)[^=]*=[ym]$' .config; then say "LuCI/u
 if grep -qE '^CONFIG_TARGET_ROOTFS_(SQUASHFS|UBIFS|EXT4FS)=y' .config; then say "a rootfs filesystem is enabled: refusing"; exit 3; fi
 sh "$top/tools/ramtest/ramtest-artifacts.sh" prevent "$core" >> "$log" 2>&1 || { say "AX23 initramfs-factory.ubi recipe not as expected: refusing"; exit 3; }
 
-say "4. rootfs overlay: no ath11k autoload"
-mkdir -p files/etc/modules.d
-printf '%s\n' '# RAM test: ath11k_ahb is loaded by hand (modprobe ath11k debug_mask=0x61; modprobe ath11k_ahb)' > files/etc/modules.d/ath11k-ahb
+say "4. rootfs overlays: manual Stage 4a gate and no ath11k autoload"
+mkdir -p files/etc/modules.d files/etc/uci-defaults
+printf '%s\n' '# RAM test: load ath11k manually only after M1; use the documented kmodloader module-options directory for debug_mask=0x61' > files/etc/modules.d/ath11k-ahb
+install -m 0644 "$top/tools/ramtest/overlays/stage4a/zz-stage4a-manual" files/etc/uci-defaults/zz-stage4a-manual
 
 say "5. build (initramfs FIT only)"
 touch "$tmp/stamp"

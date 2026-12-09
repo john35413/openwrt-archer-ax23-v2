@@ -13,11 +13,14 @@ Exit 0 only if every check passes:
      dts-candidate/check-candidate.py --layout=a on its decompiled text
      (wcss-sec root PD, SMP2P bits, boot-args, BDF/M3 addresses, 48 MiB
      window, reserved total unchanged when --baseline-dts is given).
-  C. --rootfs (the image's staged root): ath11k_ahb is not autoloaded
-     (no modules.d line loads ath11k or ath11k_ahb); the three .mbn links
-     resolve to .mdt files beside them; ath11k.ko carries the QMI
-     memory-request debug strings (ATH_DEBUG build); the NSS defaults keep
-     nss.general.wifi_offload=0 and no firewall default enables flow offload.
+  C. --rootfs (the image's staged root): the Stage 4a manual UCI overlay is
+     present after NSS defaults, the installed nss service has its manual gate,
+     configured radios/APs are quarantined, ath11k/ath11k_ahb/ath11k_pci are
+     loadable modules but are neither built in nor autoloaded from modules.d,
+     modules-boot.d or an early-userspace/hotplug/udev MODALIAS module-loader
+     hook (excluding the separately gate-checked NSS init service); firmware links
+     and ATH_DEBUG strings are valid; Wi-Fi offload and firewall software flow
+     offload remain disabled by default.
   D. --bin (the build's bin directory): no installable image exists
      (sysupgrade, factory, squashfs, ubifs, .ubi, .img, .bin, .trx, .chk;
      INSTALLABLE, kept equal to ramtest-artifacts.sh), i.e. nothing
@@ -127,16 +130,140 @@ def wifi_offload_default(root):
                   f"({[n for n, _ in setters[first + 1:]]}); before={before} unconditional-after={after_bad} config1={cfg1}")
 
 
+def stage4a_manual_gate(root):
+    root = Path(root)
+    defaults = root / "etc" / "uci-defaults"
+    overlay = defaults / "zz-stage4a-manual"
+    text = overlay.read_text(errors="replace") if overlay.is_file() else ""
+    settings = {
+        "manual_activation": "1",
+        "wifi_autoload": "0",
+        "wifi_offload": "0",
+    }
+    correct = bool(text)
+    for key, value in settings.items():
+        pattern = rf"^\s*uci\s+-q\s+set\s+nss\.general\.{key}=['\"]{value}['\"]\s*$"
+        correct = correct and bool(re.search(pattern, text, re.M))
+    check(correct, "C. Stage 4a overlay sets manual_activation=1, wifi_autoload=0 and wifi_offload=0")
+    names = sorted(p.name for p in defaults.glob("*") if p.is_file())
+    required = ("98-nss-offload", "99-nss-topology", "zz-stage4a-manual")
+    ordered = all(n in names for n in required) and names.index(required[2]) > names.index(required[1]) > names.index(required[0])
+    check(ordered, "C. Stage 4a overlay runs after NSS UCI defaults")
+    quarantine = 'uci -q set "wireless.$section.disabled=1"' in text
+    no_wireless_ok = "[ ! -e /etc/config/wireless ] && exit 0" in text
+    check(quarantine and no_wireless_ok,
+          "C. Stage 4a overlay disables every configured radio/AP and tolerates absent wireless config")
+
+
+def ath11k_load_safety(root):
+    root = Path(root)
+    modules = ("ath11k", "ath11k_ahb", "ath11k_pci")
+    loads = []
+    for directory in ("etc/modules.d", "etc/modules-boot.d"):
+        for f in sorted((root / directory).glob("*")):
+            if f.is_file():
+                for line in f.read_text(errors="replace").splitlines():
+                    words = line.split("#", 1)[0].split()
+                    if words and words[0] in modules:
+                        loads.append(f"{f.relative_to(root)}: {words[0]}")
+    check(not loads, f"C. no ath11k module is autoloaded from modules.d/modules-boot.d ({loads or 'none'})")
+
+    builtins = []
+    names = {f"{m}.ko" for m in modules}
+    for f in sorted((root / "lib/modules").glob("*/modules.builtin")):
+        for line in f.read_text(errors="replace").splitlines():
+            if Path(line.strip()).name in names:
+                builtins.append(f"{f.relative_to(root)}: {line.strip()}")
+    check(not builtins, f"C. ath11k core/AHB/PCI are not built into the kernel ({builtins or 'none'})")
+
+    for module in modules:
+        found = list(root.glob(f"lib/modules/*/{module}.ko"))
+        check(len(found) == 1, f"C. {module}.ko is present as a loadable module (found {len(found)})")
+
+    init = root / "etc/init.d/nss"
+    body = ""
+    if init.is_file():
+        source = init.read_text(errors="replace")
+        start = source.find("start_service() {")
+        end = source.find("\n}", start)
+        if start >= 0 and end > start:
+            body = source[start:end]
+    gate = body.find("if manual_activation_enabled; then")
+    first_action = body.find("\n\t. /lib/nss/functions.sh")
+    # Make sure no service action can run before the gate, or inside the
+    # manual branch before it returns. Checking only that the gate text occurs
+    # before the helper include would miss a newly added modprobe/switch call
+    # inserted earlier (or into the gated branch itself).
+    action = re.compile(
+        r"\b(?:modprobe|insmod|rmmod|switch_to_trunk|switch_to_8021q|"
+        r"wifi_load|procd_open_instance|procd_set_param|procd_close_instance)\b"
+    )
+    manual_end = body.find("\n\tfi", gate) if gate >= 0 else -1
+    before_gate = body[:gate] if gate >= 0 else body
+    manual_branch = body[gate:manual_end] if gate >= 0 and manual_end > gate else ""
+    before_gate = re.sub(r"(?m)^\s*#.*$", "", before_gate)
+    manual_branch = re.sub(r"(?m)^\s*#.*$", "", manual_branch)
+    no_early_action = not action.search(before_gate)
+    no_manual_branch_action = not action.search(manual_branch)
+    guard = (gate >= 0 and first_action >= 0 and gate < first_action
+             and "wifi_quarantine" in manual_branch
+             and no_early_action and no_manual_branch_action)
+    check(guard, "C. installed nss service gates module loading and switch takeover before action")
+
+
+def ath11k_early_userspace_load_safety(root):
+    root = Path(root)
+    candidates = []
+    for relative in (
+        "etc/rc.local",
+        "etc/hotplug.json",
+        "etc/hotplug.json.d",
+        "etc/hotplug.d",
+        "lib/hotplug.json.d",
+        "lib/hotplug.d",
+        "etc/udev/rules.d",
+        "lib/udev/rules.d",
+        "usr/lib/udev/rules.d",
+        "etc/modules-load.d",
+        "lib/modules-load.d",
+        "usr/lib/modules-load.d",
+        "etc/uci-defaults",
+        "lib/preinit",
+        "etc/init.d",
+    ):
+        path = root / relative
+        if path.is_file():
+            candidates.append(path)
+        elif path.is_dir():
+            candidates.extend(
+                f for f in path.rglob("*")
+                if f.is_file() and f.relative_to(root).as_posix() != "etc/init.d/nss"
+            )
+
+    unsafe = []
+    loader = re.compile(r"\b(?:modprobe|insmod|kmodloader)\b", re.I)
+    trigger = re.compile(r"\b(?:ath11k(?:_ahb|_pci)?|modalias|request_module)\b", re.I)
+    for path in candidates:
+        text = path.read_text(errors="replace")
+        # Shell comments are not executable; JSON configuration has no comment
+        # syntax, so the same conservative line filter is harmless there.
+        active_lines = []
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            active_lines.append(re.sub(r"\s+#.*$", "", line))
+        active = "\n".join(active_lines)
+        if loader.search(active) and trigger.search(active):
+            unsafe.append(str(path.relative_to(root)))
+    check(not unsafe,
+          f"C. no ath11k or MODALIAS module loader is configured in early userspace ({unsafe or 'none'})")
+
+
 def part_c(root):
     root = Path(root)
-    loads = []
-    for f in sorted((root / "etc" / "modules.d").glob("*")) + sorted((root / "etc" / "modules-boot.d").glob("*")):
-        if f.is_file():
-            for line in f.read_text(errors="replace").splitlines():
-                w = line.split("#", 1)[0].split()
-                if w and w[0] in ("ath11k", "ath11k_ahb"):
-                    loads.append(f"{f.relative_to(root)}: {w[0]}")
-    check(not loads, f"C. ath11k is not autoloaded (modules.d lines loading it: {loads or 'none'})")
+    stage4a_manual_gate(root)
+    ath11k_load_safety(root)
+    ath11k_early_userspace_load_safety(root)
     fw = root / "lib" / "firmware" / "ath11k"
     for l in LINKS:
         p = fw / l
