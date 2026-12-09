@@ -149,6 +149,15 @@ def stage4a_manual_gate(root):
     required = ("98-nss-offload", "99-nss-topology", "zz-stage4a-manual")
     ordered = all(n in names for n in required) and names.index(required[2]) > names.index(required[1]) > names.index(required[0])
     check(ordered, "C. Stage 4a overlay runs after NSS UCI defaults")
+    later_manual_setters = []
+    if required[2] in names:
+        for name in names[names.index(required[2]) + 1:]:
+            path = defaults / name
+            content = path.read_text(errors="replace") if path.is_file() else ""
+            if re.search(r"\buci\b.*\bset\b.*\bnss\.general\.manual_activation\s*=", content):
+                later_manual_setters.append(name)
+    check(not later_manual_setters,
+          f"C. no later UCI default overrides manual_activation ({later_manual_setters or 'none'})")
     quarantine = 'uci -q set "wireless.$section.disabled=1"' in text
     no_wireless_ok = "[ ! -e /etc/config/wireless ] && exit 0" in text
     check(quarantine and no_wireless_ok,
@@ -182,8 +191,13 @@ def ath11k_load_safety(root):
 
     init = root / "etc/init.d/nss"
     body = ""
+    manual_helper = ""
     if init.is_file():
         source = init.read_text(errors="replace")
+        helper_start = source.find("manual_activation_enabled() {")
+        helper_end = source.find("\n}", helper_start)
+        if helper_start >= 0 and helper_end > helper_start:
+            manual_helper = source[helper_start:helper_end]
         start = source.find("start_service() {")
         end = source.find("\n}", start)
         if start >= 0 and end > start:
@@ -207,8 +221,9 @@ def ath11k_load_safety(root):
     no_manual_branch_action = not action.search(manual_branch)
     guard = (gate >= 0 and first_action >= 0 and gate < first_action
              and "wifi_quarantine" in manual_branch
+             and "/etc/uci-defaults/zz-stage4a-manual" in manual_helper
              and no_early_action and no_manual_branch_action)
-    check(guard, "C. installed nss service gates module loading and switch takeover before action")
+    check(guard, "C. installed nss service fails closed while the Stage 4a UCI-default overlay is pending")
 
 
 def ath11k_early_userspace_load_safety(root):

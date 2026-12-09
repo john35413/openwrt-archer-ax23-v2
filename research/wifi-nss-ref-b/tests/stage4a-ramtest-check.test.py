@@ -107,6 +107,16 @@ class Stage4aRootfsGateTests(unittest.TestCase):
             self.make_root(root, manual=manual)
             self.assertTrue(any("disables every configured radio/AP" in f for f in self.check_root(root)))
 
+    def test_later_uci_default_cannot_disable_manual_activation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_root(root)
+            (root / "etc/uci-defaults/zzz-override").write_text(
+                "uci -q set nss.general.manual_activation='0'\n"
+            )
+            self.assertTrue(any("later UCI default overrides manual_activation" in f
+                                for f in self.check_root(root)))
+
     def test_missing_service_guard_fails(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -114,7 +124,16 @@ class Stage4aRootfsGateTests(unittest.TestCase):
                 "if manual_activation_enabled; then", "if manual_activation_gate_removed; then", 1
             )
             self.make_root(root, init=init)
-            self.assertTrue(any("service gates module loading" in f for f in self.check_root(root)))
+            self.assertTrue(any("service fails closed" in f for f in self.check_root(root)))
+
+    def test_service_without_pending_defaults_fail_closed_guard_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            init = NSS_INIT.read_text().replace(
+                "\t[ ! -e /etc/uci-defaults/zz-stage4a-manual ] || return 0\n", "", 1
+            )
+            self.make_root(root, init=init)
+            self.assertTrue(any("UCI-default overlay is pending" in f for f in self.check_root(root)))
 
     def test_service_module_action_before_manual_gate_fails(self):
         with tempfile.TemporaryDirectory() as td:
@@ -125,7 +144,7 @@ class Stage4aRootfsGateTests(unittest.TestCase):
                 1,
             )
             self.make_root(root, init=init)
-            self.assertTrue(any("service gates module loading" in f for f in self.check_root(root)))
+            self.assertTrue(any("service fails closed" in f for f in self.check_root(root)))
 
     def test_service_module_action_inside_manual_branch_fails(self):
         with tempfile.TemporaryDirectory() as td:
@@ -136,7 +155,7 @@ class Stage4aRootfsGateTests(unittest.TestCase):
                 1,
             )
             self.make_root(root, init=init)
-            self.assertTrue(any("service gates module loading" in f for f in self.check_root(root)))
+            self.assertTrue(any("service fails closed" in f for f in self.check_root(root)))
 
     def test_service_switch_takeover_inside_manual_branch_fails(self):
         with tempfile.TemporaryDirectory() as td:
@@ -147,7 +166,7 @@ class Stage4aRootfsGateTests(unittest.TestCase):
                 1,
             )
             self.make_root(root, init=init)
-            self.assertTrue(any("service gates module loading" in f for f in self.check_root(root)))
+            self.assertTrue(any("service fails closed" in f for f in self.check_root(root)))
 
     def test_hotplug_ath11k_loader_fails(self):
         with tempfile.TemporaryDirectory() as td:

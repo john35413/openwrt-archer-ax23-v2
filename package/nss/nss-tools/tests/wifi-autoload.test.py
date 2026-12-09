@@ -20,12 +20,15 @@ class WifiAutoloadTests(unittest.TestCase):
 
     def run_init(self, *, wifi_autoload=None, manual_activation="0", enabled="0", init=INIT,
                  command="start_service", fail_set=False, no_wireless=False,
-                 expect_success=True, source_override=None):
+                 expect_success=True, source_override=None, pending_defaults=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             log = root / "calls"
             script = root / "nss.init"
             source = (source_override if source_override is not None else init.read_text()).replace("\r\n", "\n")
+            source = source.replace("/etc/uci-defaults/zz-stage4a-manual", "./stage4a-pending")
+            if pending_defaults:
+                (root / "stage4a-pending").touch()
             lint = subprocess.run([self.sh, "-n"], input=source, text=True, capture_output=True)
             self.assertEqual(lint.returncode, 0, lint.stderr)
             if init == DWMAC:
@@ -65,7 +68,7 @@ class WifiAutoloadTests(unittest.TestCase):
             if wifi_autoload is not None:
                 env["TEST_AUTOLOAD"] = wifi_autoload
             p = subprocess.run([self.sh, "-c", '. "$1"; ' + command, "sh", str(script)],
-                               env=env, text=True, capture_output=True)
+                               cwd=root, env=env, text=True, capture_output=True)
             self.assertEqual(p.returncode == 0, expect_success, p.stderr)
             return (log.read_text() if log.exists() else "", p.returncode)
 
@@ -89,6 +92,24 @@ class WifiAutoloadTests(unittest.TestCase):
         self.assertNotIn("switch_to_trunk", calls)
         self.assertNotIn("switch_to_8021q", calls)
         self.assertIn("wireless.radio0.disabled=1", calls)
+
+    def test_pending_stage4a_defaults_fails_closed_in_both_service_variants(self):
+        for init in (INIT, DWMAC):
+            with self.subTest(init=init.name):
+                calls, _ = self.run_init(init=init, command="start_service", manual_activation="0",
+                                         enabled="0", wifi_autoload="0", pending_defaults=True,
+                                         expect_success=True)
+                self.assertNotIn("modprobe", calls)
+                self.assertNotIn("switch_to_trunk", calls)
+                self.assertNotIn("switch_to_8021q", calls)
+
+    def test_negative_control_pending_defaults_without_guard_reaches_old_start_path(self):
+        guard = '\t[ ! -e /etc/uci-defaults/zz-stage4a-manual ] || return 0\n'
+        source = INIT.read_text().replace("\r\n", "\n").replace(guard, "", 1)
+        calls, _ = self.run_init(init=INIT, command="start_service", manual_activation="0",
+                                 enabled="0", wifi_autoload=None, pending_defaults=True,
+                                 source_override=source)
+        self.assertIn("modprobe ath11k", calls)
 
     def test_negative_control_reproduces_early_switch_takeover(self):
         text = DWMAC.read_text()

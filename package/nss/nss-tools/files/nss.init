@@ -27,6 +27,10 @@ USE_PROCD=1
 NSSOFF=/sys/module/ath11k/parameters/nss_offload
 
 manual_activation_enabled() {
+	# OpenWrt leaves a failed uci-defaults file in place. In this diagnostic
+	# image that pending file is a fail-closed marker: do not arm NSS if the
+	# one-shot manual configuration did not finish successfully.
+	[ ! -e /etc/uci-defaults/zz-stage4a-manual ] || return 0
 	[ "$(uci -q get nss.general.manual_activation 2>/dev/null)" = "1" ]
 }
 
