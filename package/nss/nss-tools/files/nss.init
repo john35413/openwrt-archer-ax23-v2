@@ -26,6 +26,38 @@ USE_PROCD=1
 
 NSSOFF=/sys/module/ath11k/parameters/nss_offload
 
+manual_activation_enabled() {
+	[ "$(uci -q get nss.general.manual_activation 2>/dev/null)" = "1" ]
+}
+
+wifi_autoload_enabled() {
+	# Unset preserves the production behavior. Diagnostic images set this to
+	# 0 so the operator can capture pre-ath11k memory and load the module only
+	# after the read-only, Q6 and memory gates have been checked.
+	[ "$(uci -q get nss.general.wifi_autoload 2>/dev/null)" != "0" ]
+}
+
+wifi_quarantine() {
+	# Stage 4a is a diagnostic boot: neutralize preserved AP/radio config in
+	# the volatile UCI delta before netifd starts. Do not commit this overlay.
+	local config
+	if ! config="$(uci -q show wireless 2>/dev/null)"; then
+		# No wireless package/config is safe: there are no saved radios to start.
+		# If a config file exists, however, a UCI read error must fail closed.
+		[ -e /etc/config/wireless ] && return 1
+		return 0
+	fi
+	printf '%s\n' "$config" | while IFS= read -r line; do
+		case "$line" in
+			wireless.*=wifi-device|wireless.*=wifi-iface)
+				section=${line#wireless.}
+				section=${section%%=*}
+				uci -q set "wireless.$section.disabled=1" || exit 1
+				;;
+		esac
+	done
+}
+
 wifi_load_host() {
 	modprobe ath11k 2>/dev/null
 	[ -w $NSSOFF ] && echo 0 > $NSSOFF
@@ -35,6 +67,22 @@ wifi_load_host() {
 
 start_service() {
 	local wifi_offload=1
+	if manual_activation_enabled; then
+		wifi_quarantine || {
+			logger -p user.err -t nss "could not quarantine saved Wi-Fi config; refusing diagnostic startup"
+			return 1
+		}
+		logger -t nss "manual diagnostic mode: NSS and ath11k autostart suppressed"
+		return 0
+	fi
+	if ! wifi_autoload_enabled; then
+		wifi_quarantine || {
+			logger -p user.err -t nss "could not quarantine saved Wi-Fi config; refusing diagnostic startup"
+			return 1
+		}
+		logger -t nss "Wi-Fi driver autoload disabled via uci (nss.general.wifi_autoload=0); leaving ath11k and AP startup to the operator"
+		return 0
+	fi
 	if [ "$(uci -q get nss.general.enabled)" = "0" ]; then
 		logger -t nss "NSS bring-up disabled via uci (nss.general.enabled=0), staying on the host stack"
 		wifi_load_host

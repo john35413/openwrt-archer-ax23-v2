@@ -35,8 +35,37 @@ FRAMEMODE=/sys/module/ath11k/parameters/frame_mode
 FWM=/sys/kernel/debug/qca-dwmac-nss/fw_mask
 GLUE_STATUS=/sys/kernel/debug/qca-dwmac-nss/status
 
+manual_activation_enabled() {
+	[ "$(uci -q get nss.general.manual_activation 2>/dev/null)" = "1" ]
+}
+
+wifi_quarantine() {
+	# Do not let a preserved AP configuration start while the operator is
+	# collecting the pre-ath11k baseline. Changes stay in the volatile UCI delta.
+	local config
+	if ! config="$(uci -q show wireless 2>/dev/null)"; then
+		[ -e /etc/config/wireless ] && return 1
+		return 0
+	fi
+	printf '%s\n' "$config" | while IFS= read -r line; do
+		case "$line" in
+			wireless.*=wifi-device|wireless.*=wifi-iface)
+				local section=${line#wireless.}
+				section=${section%%=*}
+				uci -q set "wireless.$section.disabled=1" || exit 1
+				;;
+		esac
+	done
+}
+
 wifi_load() {
 	local offload="$1"
+	# Preserve production behavior when unset. Diagnostic Stage 4a sets this
+	# to 0 so failure/fallback paths cannot silently initialize ath11k.
+	if [ "$(uci -q get nss.general.wifi_autoload 2>/dev/null)" = "0" ]; then
+		logger -t nss "Wi-Fi autoload suppressed by nss.general.wifi_autoload=0"
+		return 0
+	fi
 
 	modprobe ath11k 2>/dev/null
 	[ -w $NSSOFF ] && echo "$offload" > $NSSOFF
@@ -218,6 +247,19 @@ switch_to_8021q() {
 
 start_service() {
 	local mask wifi_offload topology
+
+	# This check must precede tagger/fabric handling: switch_to_trunk() and
+	# switch_to_8021q() change live DSA ownership before NSS is armed. A RAM-test
+	# boot remains on the native host topology until the operator explicitly
+	# clears manual_activation in the volatile UCI delta and starts this service.
+	if manual_activation_enabled; then
+		wifi_quarantine || {
+			logger -p user.err -t nss "could not quarantine saved Wi-Fi config; refusing diagnostic startup"
+			return 1
+		}
+		logger -t nss "manual diagnostic mode: NSS takeover and ath11k autostart suppressed"
+		return 0
+	fi
 
 	. /lib/nss/functions.sh
 
