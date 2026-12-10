@@ -148,6 +148,13 @@ class TestAx23WanLed(unittest.TestCase):
                 res = subprocess.run(["sh", "-n", str(p)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
 
+    def test_patch_uses_lf_before_application(self) -> None:
+        self.assertNotIn(
+            b"\r",
+            PATCH_PATH.read_bytes(),
+            "the WAN LED patch must not inject CRLF into packaged shell scripts",
+        )
+
     def test_no_carrier_turns_both_leds_off(self) -> None:
         for carrier_val in ("0", None):
             with tempfile.TemporaryDirectory() as td:

@@ -2,6 +2,7 @@
 *.init text eol=lf
 *.defaults text eol=lf
 *.fragment text eol=lf
+patches/0023-add-tplink-archer-ax23-v2-wan-led-hotplug.patch text eol=lf
 package/ax23-radio/files/* text eol=lf
 package/nss/nss-tools/files/* text eol=lf
 tools/ramtest/overlays/stage4a/zz-stage4a-manual text eol=lf
