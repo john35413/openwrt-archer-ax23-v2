@@ -190,8 +190,10 @@ with tempfile.TemporaryDirectory() as d:
     def neg(name, expect, rc_txt):
         rc, txt = rc_txt
         failed = [l for l in txt.splitlines() if l.startswith("FAIL")]
-        ok(rc != 0 and any(l.startswith("FAIL " + expect) for l in failed),
-           f"negative {name}: gate fails at {expect} ({len(failed)} FAIL lines)")
+        passed = rc != 0 and any(l.startswith("FAIL " + expect) for l in failed)
+        ok(passed, f"negative {name}: gate fails at {expect} ({len(failed)} FAIL lines)")
+        if not passed:
+            print(txt)
 
     # A: kernel changed, one partition writable, marker missing
     k2 = w / "kernel2.bin"
