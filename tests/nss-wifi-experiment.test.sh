@@ -20,7 +20,7 @@ check() {
 		fail=1
 	fi
 }
-run() { NSS_WIFI_ROOT="$root" NSS_TEST_FW_VERSION="${NSS_TEST_FW_VERSION:-NSS.FW.12.2-156-MP.R}" "$script" "$@" 2>&1; }
+run() { NSS_WIFI_ROOT="$root" NSS_TEST_FW_VERSION="${NSS_TEST_FW_VERSION:-NSS.FW.12.2-156-MP.R}" sh "$script" "$@" 2>&1; }
 exit_code() { if run "$@" >/dev/null 2>&1; then printf '0'; else printf '%s' "$?"; fi; }
 uci_file="$root/tmp/uci.db"
 mkdir -p "$root/bin" "$root/tmp/sysinfo" "$root/etc/nss" \
