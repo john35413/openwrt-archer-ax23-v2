@@ -72,7 +72,10 @@ with tempfile.TemporaryDirectory() as d:
 
     # 2. staged from the committed tree; dirty worktree ignored; idempotent
     clone = w / "ref"
-    subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(REF), str(clone)], check=True)
+    # This fixture intentionally clones the pinned build tree, whose owner may
+    # differ from the current host-test user (e.g. root in WSL). Keep the
+    # safe-directory exception scoped to this one child Git invocation.
+    subprocess.run(["git", "-c", "safe.directory=*", "clone", "-q", "--shared", "--no-checkout", str(REF), str(clone)], check=True)
     git("checkout", "-q", "HEAD", "--", "package/kernel/qca8337-nss", "package/kernel/rtl8367s-nss", cwd=clone)
     c = clone / "package/kernel/qca8337-nss/src/qca8337_nss.c"
     c.write_bytes(c.read_bytes() + b"\n/* DIRTY WORKTREE */\n")
