@@ -1,0 +1,4 @@
+*.sh text eol=lf
+package/nss/nss-tools/files/nss-dwmac-up text eol=lf
+package/nss/nss-tools/files/nss-wifi-experiment text eol=lf
+package/patches/firewall4/100-nss-ecm-flowtable-guard.patch whitespace=-blank-at-eol,-space-before-tab
