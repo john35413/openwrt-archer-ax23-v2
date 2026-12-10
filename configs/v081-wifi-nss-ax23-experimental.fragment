@@ -1,0 +1,6 @@
+# AX23 experimental Wi-Fi NSS variant.
+# Apply after configs/v081-wifi-nss-compile.fragment and run defconfig.
+# The source DTS exposes WLAN NSS handlers only in this research line;
+# nss.general.wifi_offload remains 0 in AX23 uci-defaults. The operator must
+# use nss-wifi-experiment prepare after same-device Stage 4a gates pass.
+CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_tplink_archer-ax23-v2=y

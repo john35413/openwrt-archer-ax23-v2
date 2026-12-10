@@ -6,7 +6,7 @@
 
 **Status:**
 - **Research, compile only.** No image here is meant to be flashed.
-- **AX23 DTS unchanged:** the AX23 device tree is not modified, so at runtime the Q6 would still boot on `qcom_q6v5_mpd`. A Wi-Fi NSS build of this line is therefore **not runnable** until the device-tree work in §5 is reviewed with Sply and gated on hardware.
+- **Candidate AX23 DTS is experimental:** this branch exposes the two NSS Wi-Fi capability properties and selects radio firmware memory mode 2. That only advertises the expected firmware hooks; it does not prove AX23 QSEE/TrustZone, Q6 user-PD startup, firmware ABI, dual-radio ownership, or crash recovery. This line is still not boot-tested and is not a working Wi-Fi NSS image.
 - **Evidence labels:** SOURCE REVIEWED / HOST TESTED / TARGET COMPILED / QEMU TESTED / HARDWARE VERIFIED. Nothing here is HARDWARE VERIFIED, and no performance is claimed.
 - **No proprietary data:** no firmware, board data or ART data is included or referenced by content.
 
@@ -177,12 +177,12 @@ make -C <core> target/linux/compile package/kernel/mac80211/compile package/feed
 ```
 The stage script also copies the reference `package/kernel/mac80211/files/`. The first compile, on 2026-12-06 (research commit a8483fe), built every module and then failed packaging kmod-ath11k because that directory was missing; c4b3f89 fixes it.
 
-### 7.1 Result (2026-12-06 16:19, research commit c4b3f89): TARGET COMPILED, not run
+### 7.1 Historical compile result (2026-12-06 16:19, research commit c4b3f89): TARGET COMPILED, not run
 - **Modules:** mac80211, cfg80211, ath11k, ath11k_ahb and qca-nss-drv packaged; vermagic `6.18.55 SMP mod_unload aarch64` throughout.
 - **Symbols:** ath11k.ko has 277 undefined, all resolved by the kernel, qca-nss-drv or backports; ath11k_ahb.ko has 122, all resolved, including `qcom_scm_pas_set_wifi_power_mode`, `rproc_get_by_phandle` and `qcom_smem_state_*` from the reference kernel patches.
 - **Config:** `CPTCFG_ATH11K_NSS_SUPPORT`, `CPTCFG_ATH11K_NSS_MEM_PROFILE_256M`, `CPTCFG_MAC80211_NSS_SUPPORT`; qca-nss-drv `-DNSS_MEM_PROFILE_LOW`, 12.2.
 - **Present in compiled sources:** the 5 ports (vdev_free static, `bank_free(ab, desc_bank)`, the exact ring size, 6 `tx_ids_used` references, the `host_tx=` debugfs line); `host_tx_allocated`; `ATH11K_NSS_256M_TX_DESC_LIMIT 4096`; the runtime `mem_profile` table; `qcom,smp2p-feature-ssr-ack` in ipq5018.dtsi.
-- **Unchanged:** the AX23 DTS. The modules therefore cannot boot the Q6 on an AX23 image as it stands (§5). No image built, nothing run.
+- **That historical build used the earlier unchanged AX23 DTS.** The current research source has since added capability properties and mode-2 settings, but they have not been independently compiled or boot-tested as of this historical result. No image was built and nothing was run in that compile.
 - **Evidence:** `outputs/dec06-unified-review/VERIFY-REFB.log` in the workspace; the build log is `/home/ax23build/dec06-wifinss/refb-build.log`.
 Build as a non-root user, with git `safe.directory` covering the tree and `feeds/*`. If the staging_dir was copied from another tree, relocate it first (see CONTINUATION.md, "host-tool contamination").
 

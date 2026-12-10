@@ -170,11 +170,12 @@
 	reg = <0x0 0x40000000 0x0 0x800000>;
 };
 
-/* Wired-only v0.8: do not register unused Wi-Fi offload handlers in nss-drv. */
-&nss0 {
-	/delete-property/ qcom,wlanredirect-enabled;
-	/delete-property/ qcom,wlan-dataplane-offload-enabled;
-};
+/*
+ * Wi-Fi NSS is compiled into this research image, but remains disabled by
+ * default in UCI (nss.general.wifi_offload=0). Keep the firmware handlers
+ * available so the explicit, reboot-only experiment can register wifili.
+ * This DTS change is experimental and must not enter the control image.
+ */
 
 &crypto { status = "okay"; };
 &cryptobam { status = "okay"; };

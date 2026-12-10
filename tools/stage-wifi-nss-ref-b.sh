@@ -8,9 +8,12 @@
 #     core: OpenWrt 98b1185 with this repository's patches/ applied
 #     ref:  kuncy7/openwrt-nss-edma 13b4ecf (pinned reference)
 #
-# Never used by the non-NSS or wired-NSS AX23 images. It does not change the
-# AX23 DTS: the Q6 stays on qcom_q6v5_mpd at runtime, so the result is NOT a
-# working Wi-Fi NSS image. See research/wifi-nss-ref-b/README.md.
+# Never used by the non-NSS or wired-NSS AX23 images. This staging script
+# does not itself stage the AX23 DTS or a complete bootable profile. The
+# candidate DTS advertises the Wi-Fi NSS capabilities, but QSEE/Q6 user-PD,
+# firmware ABI, data-path ownership and radio recovery remain unverified on
+# AX23 hardware. This is compile/research work, not a working Wi-Fi NSS image.
+# See research/wifi-nss-ref-b/README.md.
 set -eu
 
 core=$(realpath "$1")
@@ -98,4 +101,4 @@ for p in qca8337-nss:02a7d49d825d75603caafa50bf80ddd2fc10bb2e rtl8367s-nss:73eb1
 done
 
 printf '%s\n' 'Staged strategy-B Wi-Fi NSS research source (compile only).'
-printf '%s\n' 'AX23 DTS unchanged: Q6 still on q6v5_mpd; not a runnable Wi-Fi NSS image.'
+printf '%s\n' 'No complete AX23 Wi-Fi NSS boot profile or hardware validation is implied.'
