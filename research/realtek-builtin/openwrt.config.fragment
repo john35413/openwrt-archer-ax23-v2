@@ -1,0 +1,6 @@
+# These drivers are built into vmlinux in this experiment; do not stage
+# kernel-module packages or their module autoload entries.
+# CONFIG_PACKAGE_kmod-dsa is not set
+# CONFIG_PACKAGE_kmod-dsa-realtek is not set
+# CONFIG_PACKAGE_kmod-dsa-rtl8365mb is not set
+# CONFIG_PACKAGE_kmod-phy-realtek is not set

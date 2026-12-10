@@ -1,0 +1,9 @@
+--- a/target/linux/qualcommax/image/ipq50xx.mk
++++ b/target/linux/qualcommax/image/ipq50xx.mk
+@@ -297,6 +297,5 @@ define Device/tplink_archer-ax23-v2
+ 		ipq-wifi-tplink_archer-ax23-v2 \
+ 		ax23-radio \
+ 		kmod-ledtrig-network \
+-		kmod-dsa-rtl8365mb \
+ 		-kmod-usb3 -kmod-usb-dwc3 -kmod-usb-dwc3-qcom \
+ 		-kmod-rtc-pcf8563 -e2fsprogs -kmod-fs-ext4 -losetup
