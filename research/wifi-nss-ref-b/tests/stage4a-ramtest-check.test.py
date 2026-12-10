@@ -65,6 +65,9 @@ class Stage4aRootfsGateTests(unittest.TestCase):
     def check_wifi_default(self, root):
         return checker.wifi_offload_default(root)[0]
 
+    def test_ath_debug_symbol_check_rejects_non_elf_module(self):
+        self.assertFalse(checker.elf_has_defined_symbol(b"not an ELF module", "__ath11k_dbg"))
+
     def test_wifi_default_allows_explicit_safe_zero_setter(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

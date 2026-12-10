@@ -29,6 +29,7 @@ Exit 0 only if every check passes:
 """
 import argparse
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,9 @@ CANDIDATE_CHECK = HERE.parents[1] / "research" / "wifi-nss-ref-b" / "dts-candida
 # Exported only by the ATH_DEBUG implementation in the pinned mac80211 tree.
 # QMI/debug text strings can remain in non-debug objects and are not a reliable
 # build-configuration discriminator.
-ATH_DEBUG_MARKER = b"__ath11k_dbg"
+# ATH_DEBUG defines and exports this function. Non-debug modules may contain
+# the text in tracepoint strings, so require a defined global ELF symbol.
+ATH_DEBUG_SYMBOL = "__ath11k_dbg"
 LINKS = ("IPQ5018/hw1.0/q6_fw.mbn", "IPQ5018/hw1.0/m3_fw.mbn", "QCN6122/hw1.0/m3_fw.mbn")
 INSTALLABLE = r"(sysupgrade|factory|squashfs|ubifs|\.ubi$|\.ubifs$|\.img$|\.img\.gz$|\.bin$|\.trx$|\.chk$)"
 FAIL = []
@@ -49,6 +52,60 @@ def check(ok, msg):
     print(("PASS " if ok else "FAIL ") + msg)
     if not ok:
         FAIL.append(msg)
+
+
+def elf_has_defined_symbol(blob, wanted):
+    """Check ELF symbol tables without depending on host binutils/pyelftools."""
+    if len(blob) < 64 or blob[:4] != b"\x7fELF":
+        return False
+    elf_class, encoding = blob[4], blob[5]
+    if elf_class not in (1, 2) or encoding not in (1, 2):
+        return False
+    endian = "<" if encoding == 1 else ">"
+    try:
+        if elf_class == 2:
+            shoff = struct.unpack_from(endian + "Q", blob, 40)[0]
+            shentsize, shnum = struct.unpack_from(endian + "HH", blob, 58)
+            shfmt = endian + "IIQQQQIIQQ"
+            symfmt = endian + "IBBHQQ"
+        else:
+            shoff = struct.unpack_from(endian + "I", blob, 32)[0]
+            shentsize, shnum = struct.unpack_from(endian + "HH", blob, 46)
+            shfmt = endian + "IIIIIIIIII"
+            symfmt = endian + "IIIBBH"
+        if shentsize < struct.calcsize(shfmt) or shoff + shentsize * shnum > len(blob):
+            return False
+        sections = [struct.unpack_from(shfmt, blob, shoff + i * shentsize) for i in range(shnum)]
+        for section in sections:
+            sec_type, sec_off, sec_size, str_index, ent_size = (
+                (section[1], section[4], section[5], section[6], section[9])
+                if elf_class == 2 else
+                (section[1], section[4], section[5], section[6], section[9])
+            )
+            if sec_type not in (2, 11) or str_index >= len(sections):
+                continue
+            strsec = sections[str_index]
+            str_off, str_size = strsec[4], strsec[5]
+            sym_size = struct.calcsize(symfmt)
+            if ent_size < sym_size or sec_off + sec_size > len(blob) or str_off + str_size > len(blob):
+                continue
+            strings = blob[str_off:str_off + str_size]
+            for offset in range(sec_off, sec_off + sec_size - sym_size + 1, ent_size):
+                symbol = struct.unpack_from(symfmt, blob, offset)
+                if elf_class == 2:
+                    name_off, info, shndx = symbol[0], symbol[1], symbol[3]
+                else:
+                    name_off, info, shndx = symbol[0], symbol[4], symbol[5]
+                if not name_off or shndx == 0 or info >> 4 not in (1, 2):
+                    continue
+                if name_off >= len(strings):
+                    continue
+                end = strings.find(b"\0", name_off)
+                if end >= 0 and strings[name_off:end].decode("ascii", errors="ignore") == wanted:
+                    return True
+    except (struct.error, IndexError, OverflowError):
+        return False
+    return False
 
 
 def fit_fdt(blob):
@@ -316,8 +373,8 @@ def part_c(root):
                     f"{' (target present)' if good else ''}")
     kos = list(root.glob("lib/modules/*/ath11k.ko"))
     data = kos[0].read_bytes() if len(kos) == 1 else b""
-    check(len(kos) == 1 and ATH_DEBUG_MARKER in data,
-          f"C. ath11k.ko is the ATH_DEBUG build (__ath11k_dbg export present; modules found {len(kos)})")
+    check(len(kos) == 1 and elf_has_defined_symbol(data, ATH_DEBUG_SYMBOL),
+          f"C. ath11k.ko is the ATH_DEBUG build (defined {ATH_DEBUG_SYMBOL} ELF symbol; modules found {len(kos)})")
     check(*wifi_offload_default(root))
     fwc = root / "etc" / "config" / "firewall"
     flow = fwc.is_file() and re.search(r"option\s+flow_offloading(_hw)?\s+'?1'?", fwc.read_text())

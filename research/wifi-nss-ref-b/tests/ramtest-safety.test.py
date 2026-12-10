@@ -127,6 +127,11 @@ def rootfs(base, **broken):
         (TOP / "package/nss/nss-tools/files/nss-offload.defaults").read_text()
     )
     topo = NSS_DEFAULTS.read_text()
+    if broken.get("no98z"):
+        # The reference NSS default also has an AX23-specific zero under its
+        # own fill-only guard; remove that branch to make this a real negative
+        # control for absence of every AX23-specific default.
+        topo = topo.replace("tplink,archer-ax23-v2", "tplink,other-ipq50xx-board")
     if broken.get("unguarded"):
         topo += "\nuci set nss.general.wifi_offload='1'\n"
     (root / "etc/uci-defaults/99-nss-topology").write_text(topo)
