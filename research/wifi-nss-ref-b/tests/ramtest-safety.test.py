@@ -20,7 +20,7 @@ Checks:
   4. ax23-ramboot-check.sh (on-device) fails a writable partition in a
      marked RAM-test DT and passes an all-read-only one (fake sysfs).
 """
-import os, re, shutil, subprocess, sys, tempfile
+import importlib.util, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 TOP = Path(__file__).resolve().parents[3]
@@ -31,6 +31,9 @@ DBG_KO = Path(os.environ["ATH11K_DEBUG_KO"])
 NODBG_KO = Path(os.environ["ATH11K_NODEBUG_KO"])
 NSS_DEFAULTS = Path(os.environ["NSS_DEFAULTS"])
 AX23_DEFAULTS = Path(os.environ["AX23_DEFAULTS"])
+spec = importlib.util.spec_from_file_location("ramtest_checker", RT / "check-refb-ramtest.py")
+checker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checker)
 DTC = next(TREE.glob("build_dir/target-*/linux-*/linux-*/scripts/dtc/dtc"))
 ENV = dict(os.environ, PATH=f"{DTC.parent}:{TREE}/staging_dir/host/bin:{os.environ['PATH']}")
 fails = 0
@@ -117,6 +120,8 @@ def rootfs(base, **broken):
             if not (broken.get("nolink") and chip == "QCN6122"):
                 (d / f"{f}.mbn").symlink_to(f"./{f}.mdt")
     shutil.copy(NODBG_KO if broken.get("nodebug") else DBG_KO, mods / "ath11k.ko")
+    if broken.get("nodebug") and checker.elf_has_defined_symbol((mods / "ath11k.ko").read_bytes(), "__ath11k_dbg"):
+        raise AssertionError("non-debug fixture unexpectedly contains the defined ATH_DEBUG symbol")
     (mods / "ath11k_ahb.ko").write_bytes(b"mock module")
     ax23 = AX23_DEFAULTS.read_text()
     if broken.get("offload"):
@@ -132,9 +137,13 @@ def rootfs(base, **broken):
         # own fill-only guard; remove that branch to make this a real negative
         # control for absence of every AX23-specific default.
         topo = topo.replace("tplink,archer-ax23-v2", "tplink,other-ipq50xx-board")
+        if "tplink,archer-ax23-v2" in topo:
+            raise AssertionError("no-AX23-default fixture still contains the AX23 board branch")
     if broken.get("unguarded"):
         topo += "\nuci set nss.general.wifi_offload='1'\n"
     (root / "etc/uci-defaults/99-nss-topology").write_text(topo)
+    if broken.get("no98z") and checker.wifi_offload_default(root)[0]:
+        raise AssertionError("no-AX23-default fixture unexpectedly satisfies the wifi_offload gate")
     if not broken.get("no_manual"):
         manual = (TOP / "tools/ramtest/overlays/stage4a/zz-stage4a-manual").read_text()
         if broken.get("manual_off"):
