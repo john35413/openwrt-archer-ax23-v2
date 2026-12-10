@@ -67,7 +67,7 @@ nss-status -j
 dmesg | grep -Ei 'qmi|q6|wcss|ath11k|wifili|NSS 256 MiB|mem_seg|failed|error|warn'
 ```
 
-Expected at this stage: correct AX23 board, 12.2 firmware string, compatible 256 MiB profiles, the three expected pbuf sysctls, `nss_offload=1`, `ath11k_ahb` loaded, two PHYs, M2 ≥16 MiB, healthy Q6/QMI/ath11k probe messages, no AP/STA/mesh VIFs and no client traffic. The activation state should remain `initialized_waiting_for_traffic`; `datapath_evidence=none` is expected without traffic. This is not a successful Wi-Fi data-path test.
+Expected at this stage: correct AX23 board, 12.2 firmware string, compatible 256 MiB profiles, the three expected pbuf sysctls, `nss_offload=1`, `ath11k_ahb` loaded, two PHYs, M2 ≥16 MiB, healthy Q6/QMI/ath11k probe messages, no AP/STA/mesh VIFs and no client traffic. The activation state should remain `initialized_waiting_for_traffic`; `datapath_evidence=none` is expected without traffic. `ecm_flow_ownership_at_check=clear` is a point-in-time check only. If it reports `conflict_or_unverified` or `ownership_conflict_or_unverified_reboot_required`, stop; do not try to repair flow ownership live. Restore host mode and reboot when reachable. This is not a successful Wi-Fi data-path test.
 
 M1 must be ≥37 MiB at the helper's second preflight immediately before `ath11k_ahb` binds, after pbuf/profile setup. The helper prints this in startup logs; collect the full log. Do not infer M1 from a later `/proc/meminfo` sample. M2 is checked after both PHYs initialize. Stop if either is below threshold.
 

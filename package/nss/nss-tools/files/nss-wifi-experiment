@@ -388,7 +388,7 @@ status() {
 	say "requested_wifi_offload=${requested:-unset}"
 	say "activation_mode=$(uci_get nss.general.wifi_activation)"
 	say "ath11k_nss_offload=${nss_mode:-unknown}"
-	say "ecm_flow_ownership=$flow_ownership"
+	say "ecm_flow_ownership_at_check=$flow_ownership"
 	say "nss_firmware=${fw:-unknown}"
 	say "wired_nss_started=$(grep -q started "$(path /sys/kernel/debug/qca-dwmac-nss/status)" 2>/dev/null && echo yes || echo no)"
 	say "phy_count=$(phy_count)"
@@ -396,6 +396,7 @@ status() {
 	say "activation_state=$state"
 	say "datapath_evidence=$evidence"
 	say 'traffic evidence is cumulative since boot; counters do not prove a flow is active now'
+	say 'flow ownership is a point-in-time check only; firewall reloads or direct nft changes can recreate a conflict after this command returns'
 	[ "$state" != ownership_conflict_or_unverified_reboot_required ] ||
 		say 'flow ownership is unsafe or could not be verified; no live rollback is attempted; restore the known host mode and reboot'
 }

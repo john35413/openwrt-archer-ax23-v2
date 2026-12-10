@@ -346,7 +346,7 @@ print(Path(sys.argv[-1]).read_bytes().hex(), end='')
         self.set_datapath_counters()
         result = self.run_script("status")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("ecm_flow_ownership=clear", result.stdout)
+        self.assertIn("ecm_flow_ownership_at_check=clear", result.stdout)
         self.assertIn("activation_state=verified_active_since_boot", result.stdout)
         self.assertIn("datapath_evidence=both_radios_packets_seen_since_boot", result.stdout)
 
@@ -355,10 +355,11 @@ print(Path(sys.argv[-1]).read_bytes().hex(), end='')
         self.write("nft-flowtable", "present\n")
         result = self.run_script("status")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("ecm_flow_ownership=conflict_or_unverified", result.stdout)
+        self.assertIn("ecm_flow_ownership_at_check=conflict_or_unverified", result.stdout)
         self.assertIn("activation_state=ownership_conflict_or_unverified_reboot_required", result.stdout)
         self.assertIn("datapath_evidence=both_radios_packets_seen_since_boot", result.stdout)
         self.assertIn("no live rollback is attempted", result.stdout)
+        self.assertIn("point-in-time check only", result.stdout)
         self.assertNotIn("activation_state=verified_active_since_boot", result.stdout)
 
     def test_enabled_software_flow_offload_downgrades_status(self):
@@ -368,7 +369,17 @@ print(Path(sys.argv[-1]).read_bytes().hex(), end='')
         self.write_state(state)
         result = self.run_script("status")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("ecm_flow_ownership=conflict_or_unverified", result.stdout)
+        self.assertIn("ecm_flow_ownership_at_check=conflict_or_unverified", result.stdout)
+        self.assertIn("activation_state=ownership_conflict_or_unverified_reboot_required", result.stdout)
+
+    def test_enabled_hardware_flow_offload_downgrades_status(self):
+        self.set_datapath_counters()
+        state = self.read_state()
+        state["firewall.@defaults[0].flow_offloading_hw"] = "1"
+        self.write_state(state)
+        result = self.run_script("status")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("ecm_flow_ownership_at_check=conflict_or_unverified", result.stdout)
         self.assertIn("activation_state=ownership_conflict_or_unverified_reboot_required", result.stdout)
 
     def test_unavailable_nft_state_is_not_reported_as_clear(self):
@@ -376,7 +387,7 @@ print(Path(sys.argv[-1]).read_bytes().hex(), end='')
         self.write("nft-fail", "1\n")
         result = self.run_script("status")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("ecm_flow_ownership=conflict_or_unverified", result.stdout)
+        self.assertIn("ecm_flow_ownership_at_check=conflict_or_unverified", result.stdout)
         self.assertIn("activation_state=ownership_conflict_or_unverified_reboot_required", result.stdout)
 
 
