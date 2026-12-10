@@ -435,6 +435,14 @@ json_cleanup() { :; }
     r = run_dsa('glinet,gl-b3000', b3000)
     check(r, {'nss.general.wifi_offload': '1'}, 'memory mode 1 keeps the offload on')
 
+    # AX23 is intentionally host-Wi-Fi by default even though its DTS can
+    # advertise Wi-Fi NSS support. The activation helper is the only supported
+    # path to set the experimental marker and request a later boot transition.
+    r = run_dsa('tplink,archer-ax23-v2', b3000)
+    check(r, {'nss.general.wifi_offload': '0'}, 'AX23 first boot keeps Wi-Fi NSS disabled')
+    r = run_dsa('tplink,archer-ax23-v2', dict(b3000, **{'nss.general.wifi_offload': '1'}))
+    check(r, {'nss.general.wifi_offload': '1'}, 'AX23 preserves an existing explicit Wi-Fi setting')
+
     # A value set by hand still wins, in either direction.
     r = run_dsa('glinet,gl-b3000', dict(b3000, **{'nss.general.wifi_offload': '0'}))
     check(r, {'nss.general.wifi_offload': '0'}, 'hand-set wifi_offload=0 kept')

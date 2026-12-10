@@ -317,6 +317,9 @@ nss_dwmac_board_defaults() {
 		return 1
 		;;
 	esac
+	# AX23 Wi-Fi NSS is a separate, gated experiment. Keep first-boot
+	# configuration on the host path; explicit operator opt-in is required.
+	[ "$1" != tplink,archer-ax23-v2 ] || wifi_offload='0'
 }
 
 [ -n "$(uci -q get nss.general.topology)" ] && exit 0
@@ -358,8 +361,15 @@ if c3po_switch_bound; then
 	[ -x /etc/init.d/qca-nss-drv ] && /etc/init.d/qca-nss-drv disable
 	[ -n "$(uci -q get nss.general.enabled)" ] || uci set nss.general.enabled='1'
 	if [ -z "$(uci -q get nss.general.wifi_offload)" ]; then
-		uci set nss.general.wifi_offload='1'
-		wifi_fw_memory_mode_2 || logger -t nss "topology dsa: a radio asks for ath11k-fw-memory-mode 1 in the DTS; Wi-Fi offload is on anyway (measured working on mode 1) - set nss.general.wifi_offload=0 if a radio misbehaves"
+		if [ "$(board_name)" = tplink,archer-ax23-v2 ]; then
+			# AX23 Wi-Fi NSS is a separate, reboot-gated experiment. The
+			# DSA fast path must keep the same host-Wi-Fi default as the
+			# board-table path below.
+			uci set nss.general.wifi_offload='0'
+		else
+			uci set nss.general.wifi_offload='1'
+			wifi_fw_memory_mode_2 || logger -t nss "topology dsa: a radio asks for ath11k-fw-memory-mode 1 in the DTS; Wi-Fi offload is on anyway (measured working on mode 1) - set nss.general.wifi_offload=0 if a radio misbehaves"
+		fi
 	fi
 	[ -n "$(uci -q get nss.general.fw_logbuf)" ] || uci set nss.general.fw_logbuf='256'
 	# board.d may split the DSA ports across both CPU links: the Redmi AX5400,

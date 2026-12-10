@@ -269,14 +269,20 @@ mkdir -p "$root/sys/kernel/debug/ath11k/ahb-c000000.wifi/dbg_infra"
 check 'mesh: configured but no vdev is reported as not offloaded' \
 	'0' "$(json_num "$(run -j)" offloaded)"
 check 'mesh: configured but no vdev says so in the text report' \
-	1 "$(run | grep -c 'mesh configured, not offloaded')"
+	1 "$(run | grep -c 'mesh:.*configured, not registered with NSS')"
+check 'wifi: nss_offload=1 without wifili counters is not called active' \
+	1 "$(run | grep -c 'no wifili packets observed since boot')"
+check 'wifi: no counters leave datapath verification pending in JSON' \
+	1 "$(run -j | grep -c '"wifi_runtime_evidence":"nss_selected_no_packets_seen"')"
+check 'wifi: selected mode is not reported as proven datapath activity' \
+	0 "$(run | grep -c 'NSS offload active')"
 
 printf 'link id 39\n' > "$root/sys/kernel/debug/ath11k/ahb-c000000.wifi/dbg_infra/links"
 
 check 'mesh: a real vdev is reported as offloaded' \
 	'1' "$(json_num "$(run -j)" offloaded)"
 check 'mesh: a real vdev says so in the text report' \
-	1 "$(run | grep -c 'mesh offloaded')"
+	1 "$(run | grep -c 'mesh:.*NSS vdev registration observed')"
 
 # ---- wifili: per-radio counters of the firmware Wi-Fi data path ------------
 # The stats file comes from qca-nss-drv, which lives in the feed, not this
@@ -330,6 +336,8 @@ check 'wifili: a mesh-only radio shows its rx in the REO column' \
 check 'wifili: the JSON carries the same counters' \
 	'{"radio":"QCN9000/0","tx_sent":2022064,"rx_delivered":177118,"rx_reaped":177120}' \
 	"$(run -j | tr -d '\n' | grep -o '{"radio":"QCN9000/0"[^}]*}')"
+check 'wifili: non-zero counters are labeled cumulative evidence in JSON' \
+	1 "$(run -j | grep -c '"wifi_runtime_evidence":"packets_seen_since_boot"')"
 links="$root/sys/kernel/debug/ath11k/ahb-c000000.wifi/dbg_infra/links"
 check 'wifili: with the mesh offloaded the table says where mesh rx goes' \
 	1 "$(run | grep -c 'mesh frames go from REO to the mesh node')"
@@ -343,6 +351,8 @@ check 'wifili: host mode shows no firmware Wi-Fi counters' \
 	0 "$(run | grep -c 'firmware Wi-Fi data path')"
 check 'wifili: and the JSON list is empty in host mode' \
 	1 "$(run -j | tr -d '\n' | grep -c '"wifili":\[\]')"
+check 'wifili: host mode is explicit in the runtime evidence field' \
+	1 "$(run -j | grep -c '"wifi_runtime_evidence":"host_selected"')"
 echo 1 > "$root/sys/module/ath11k/parameters/nss_offload"
 rm -f "$drv/wifili"
 check 'wifili: no stats file, no table' \

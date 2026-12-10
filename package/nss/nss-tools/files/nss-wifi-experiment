@@ -1,0 +1,323 @@
+#!/bin/sh
+# Reboot-only AX23 Wi-Fi NSS experiment control and diagnostics.
+# This does not unload/reload ath11k, Q6, or change datapath ownership live.
+set -eu
+
+R=${NSS_WIFI_ROOT:-}
+path() { printf '%s%s' "$R" "$1"; }
+UCI="$(command -v uci 2>/dev/null || true)"
+log() { command -v logger >/dev/null 2>&1 && logger -t nss-wifi-experiment "$*" || true; }
+say() { printf '%s\n' "$*"; }
+die() { say "ERROR: $*" >&2; exit 1; }
+
+[ -n "$UCI" ] || die 'uci is unavailable'
+. "$(path /lib/nss/functions.sh)"
+
+uci_get() { "$UCI" -q get "$1" 2>/dev/null || true; }
+board() { cat "$(path /tmp/sysinfo/board_name)" 2>/dev/null || true; }
+mem_available_kib() { awk '/^MemAvailable:/ {print $2; exit}' "$(path /proc/meminfo)" 2>/dev/null; }
+wifi_param() { cat "$(path /sys/module/ath11k/parameters/nss_offload)" 2>/dev/null || echo missing; }
+phy_count() {
+	local n=0 p
+	for p in "$(path /sys/class/ieee80211)"/phy*; do
+		[ -d "$p" ] || continue
+		n=$((n + 1))
+	done
+	printf '%s\n' "$n"
+}
+state_file() { path /run/nss-wifi-experiment.state; }
+set_state() {
+	local f tmp
+	f="$(state_file)"
+	tmp="$f.$$"
+	printf '%s\n' "$1" > "$tmp" || return 1
+	mv "$tmp" "$f" || return 1
+	log "state=$1"
+}
+gate_value() { awk -F= -v key="$1" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$(path /etc/nss/wifi-stage4a-gates)" 2>/dev/null; }
+gate_check() {
+	local sha m1 m2 result record_board
+	[ "$(board)" = 'tplink,archer-ax23-v2' ] || { say 'Stage 4a gate record is for a different board'; return 1; }
+	result="$(gate_value result)"
+	record_board="$(gate_value board)"
+	sha="$(gate_value artifact_sha256)"
+	m1="$(gate_value m1_kib)"
+	m2="$(gate_value m2_kib)"
+	[ "$result" = PASS ] || { say 'Stage 4a gate record is absent or not PASS'; return 1; }
+	[ "$record_board" = "$(board)" ] || { say 'Stage 4a record board does not match this device'; return 1; }
+	case "$sha" in *[!0-9a-fA-F]*|'') say 'Stage 4a artifact SHA-256 is missing or malformed'; return 1 ;; esac
+	[ "${#sha}" -eq 64 ] || { say 'Stage 4a artifact SHA-256 must contain 64 hex digits'; return 1; }
+	case "$m1:$m2" in *[!0-9:]*|'') say 'Stage 4a M1/M2 values are missing or malformed'; return 1 ;; esac
+	[ "$m1" -ge 37888 ] 2>/dev/null || { say 'Stage 4a M1 is below 37 MiB'; return 1; }
+	[ "$m2" -ge 16384 ] 2>/dev/null || { say 'Stage 4a M2 is below 16 MiB'; return 1; }
+}
+firmware_check() {
+	local fw
+	fw="$(nss_fw_version)"
+	case "$fw" in NSS.FW.12.2-*) return 0 ;; esac
+	say "Wi-Fi NSS requires the pinned NSS.FW.12.2 firmware; found '${fw:-unknown}'"
+	return 1
+}
+wired_nss_check() {
+	grep -q 'started' "$(path /sys/kernel/debug/qca-dwmac-nss/status)" 2>/dev/null || {
+		say 'wired NSS firmware has not reached started state'
+		return 1
+	}
+}
+dt_capabilities_check() {
+	local base nss found=0
+	base="$(path /sys/firmware/devicetree/base)"
+	for nss in "$base"/soc*/nss@40000000; do
+		[ -d "$nss" ] || continue
+		found=1
+		[ -e "$nss/qcom,wlanredirect-enabled" ] &&	[ -e "$nss/qcom,wlan-dataplane-offload-enabled" ] || {
+			say 'compiled live DTB does not advertise both Wi-Fi NSS firmware capabilities'
+			return 1
+		}
+	done
+	[ "$found" = 1 ] || { say 'compiled live DTB has no NSS node at the expected load address'; return 1; }
+}
+wifi_memory_modes_check() {
+	local f mode count=0
+	for f in "$(path /sys/firmware/devicetree/base)"/soc*/wifi*/qcom,ath11k-fw-memory-mode; do
+		[ -r "$f" ] || continue
+		mode="$(hexdump -v -e '1/1 "%02x"' "$f" 2>/dev/null)"
+		[ "$mode" = 00000002 ] || { say "radio firmware memory mode is ${mode:-missing}; expected 00000002"; return 1; }
+		count=$((count + 1))
+	done
+	[ "$count" -eq 2 ] || { say "expected two IPQ5018/QCN6122 firmware memory-mode properties, found $count"; return 1; }
+}
+software_flowoffload_check() {
+	local sw hw flowtables nft_output
+	sw="$(uci_get firewall.@defaults[0].flow_offloading)"
+	hw="$(uci_get firewall.@defaults[0].flow_offloading_hw)"
+	case "$sw" in
+		''|0) ;;
+		*) say 'software flow offloading must be disabled while NSS ECM owns flow acceleration'; return 1 ;;
+	esac
+	case "$hw" in
+		''|0) ;;
+		*) say 'hardware flow offloading must be disabled while NSS ECM owns flow acceleration'; return 1 ;;
+	esac
+	command -v nft >/dev/null 2>&1 || { say 'nft is unavailable; cannot verify ECM flow ownership'; return 1; }
+	nft_output="$(nft list flowtables 2>/dev/null)" || { say 'could not inspect active nft flowtables; refusing ECM activation'; return 1; }
+	flowtables="$(printf '%s\n' "$nft_output" | awk '/^[[:space:]]*flowtable / { n++ } END { print n + 0 }')"
+	[ "$flowtables" -eq 0 ] || { say "active nft flowtables detected ($flowtables); they bypass ECM classification"; return 1; }
+}
+require_experiment_config() {
+	[ "$(uci_get nss.general.enabled)" = 1 ] || { say 'wired NSS must be enabled'; return 1; }
+	[ "$(uci_get nss.general.wifi_offload)" = 1 ] || { say 'wifi_offload is not requested'; return 1; }
+	[ "$(uci_get nss.general.wifi_activation)" = experimental ] || { say 'explicit experimental activation mode is absent'; return 1; }
+	software_flowoffload_check || return 1
+	memory_profile_check || return 1
+}
+memory_profile_check() {
+	local nss_profile pbuf_profile
+	nss_profile="$(uci_get nss.general.mem_profile)"
+	case "$nss_profile" in
+		''|auto|256m|256M) ;;
+		*) say "AX23 Wi-Fi NSS requires the 256 MiB/auto NSS profile; found '$nss_profile'"; return 1 ;;
+	esac
+	pbuf_profile="$(uci_get pbuf.opt.memory_profile)"
+	case "$pbuf_profile" in
+		auto|256|256m*) ;;
+		*) say "AX23 Wi-Fi NSS requires qca-nss-pbuf memory_profile=auto or 256 MiB; found '${pbuf_profile:-unset}'"; return 1 ;;
+	esac
+}
+pbuf_check() {
+	local extra high wifi root
+	[ "$(board)" = 'tplink,archer-ax23-v2' ] || { say 'pbuf verification is scoped to the AX23 v2'; return 1; }
+	memory_profile_check || return 1
+	root="$(path /proc/sys/dev/nss/n2hcfg)"
+	extra="$(cat "$root/extra_pbuf_core0" 2>/dev/null || true)"
+	high="$(cat "$root/n2h_high_water_core0" 2>/dev/null || true)"
+	wifi="$(cat "$root/n2h_wifi_pool_buf" 2>/dev/null || true)"
+	[ "$extra" = 800000 ] && [ "$high" = 16336 ] && [ "$wifi" = 0 ] || {
+		say "AX23 IPQ5018 256 MiB pbuf values are not active (extra=$extra high_water=$high wifi_pool=$wifi); refusing ath11k NSS probe"
+		return 1
+	}
+	say 'AX23 IPQ5018 256 MiB pbuf values verified: extra=800000 high_water=16336 wifi_pool=0'
+}
+
+restore_prepare_config() {
+	local old_offload="$1" old_activation="$2"
+	"$UCI" set "nss.general.wifi_offload=$old_offload" || true
+	if [ -n "$old_activation" ]; then
+		"$UCI" set "nss.general.wifi_activation=$old_activation" || true
+	else
+		"$UCI" delete nss.general.wifi_activation 2>/dev/null || true
+	fi
+	"$UCI" commit nss || true
+}
+
+prepare() {
+	local old_offload old_activation mem
+	if [ "$(uci_get nss.general.wifi_offload)" = 1 ] &&
+	   [ "$(uci_get nss.general.wifi_activation)" = experimental ]; then
+		say 'already prepared; reboot is still required'
+		return 0
+	fi
+	[ "$(uci_get nss.general.wifi_offload)" = 0 ] || die 'prepare requires the known host-Wi-Fi default wifi_offload=0'
+	software_flowoffload_check || die 'ECM flow ownership is incompatible with enabled software/hardware flow offloading; no configuration changed'
+	memory_profile_check || die 'memory profile is incompatible with AX23 Wi-Fi NSS; no configuration changed'
+	[ -n "$(path /etc/nss/wifi-stage4a-gates)" ] || die 'missing Stage 4a gate record'
+	gate_check || die 'Stage 4a hardware gates have not been verified for this AX23'
+	firmware_check || die 'incompatible NSS firmware; no configuration changed'
+	wired_nss_check || die 'wired NSS is not fully initialized; no configuration changed'
+	dt_capabilities_check || die 'Wi-Fi NSS capability is not present in the running DTB; no configuration changed'
+	wifi_memory_modes_check || die 'the live DTB does not select the AX23 256 MiB radio memory mode; no configuration changed'
+	[ "$(wifi_param)" = 0 ] || die 'ath11k is not confirmed on the host path; no configuration changed'
+	[ "$(phy_count)" -eq 2 ] || die 'both baseline radios are not initialized; no configuration changed'
+	mem="$(mem_available_kib)"
+	[ -n "$mem" ] && [ "$mem" -ge 16384 ] || die 'current MemAvailable is below the 16 MiB diagnostic floor; no configuration changed'
+	old_offload="$(uci_get nss.general.wifi_offload)"
+	old_activation="$(uci_get nss.general.wifi_activation)"
+	if ! "$UCI" set nss.general.wifi_offload=1; then
+		restore_prepare_config "$old_offload" "$old_activation"
+		die 'could not stage Wi-Fi NSS setting; restored prior UCI values where possible'
+	fi
+	if ! "$UCI" set nss.general.wifi_activation=experimental; then
+		restore_prepare_config "$old_offload" "$old_activation"
+		die 'could not stage experimental activation marker; restored prior UCI values where possible'
+	fi
+	if ! "$UCI" commit nss; then
+		restore_prepare_config "$old_offload" "$old_activation"
+		die 'UCI commit failed; restored the previous Wi-Fi activation values where possible'
+	fi
+	if ! set_state reboot-required; then
+		restore_prepare_config "$old_offload" "$old_activation"
+		die 'could not record reboot-required state; restored the previous Wi-Fi activation values where possible'
+	fi
+	say 'prepared: Wi-Fi NSS is still inactive in this running kernel'
+	say 'reboot required; the next boot performs the NSS-first ath11k probe'
+	say 'M1 (37 MiB) will be checked again before ath11k AHB probe; M2 (16 MiB) after both radios initialize'
+}
+
+disable() {
+	[ "$(board)" = 'tplink,archer-ax23-v2' ] || die 'disable is scoped to the AX23 v2 experimental image; no configuration changed'
+	"$UCI" set nss.general.wifi_offload=0
+	"$UCI" delete nss.general.wifi_activation 2>/dev/null || true
+	"$UCI" commit nss || die 'could not commit host-Wi-Fi recovery configuration'
+	set_state reboot-required
+	say 'host Wi-Fi selected for the next boot; no live module transition was attempted'
+	say 'reboot required; NSS/Q6 ath11k teardown is intentionally not attempted'
+}
+
+boot_preflight() {
+	require_experiment_config || return 1
+	gate_check || return 1
+	firmware_check || return 1
+	wired_nss_check || return 1
+	dt_capabilities_check || return 1
+	wifi_memory_modes_check || return 1
+	local mem
+	mem="$(mem_available_kib)"
+	[ -n "$mem" ] && [ "$mem" -ge 37888 ] || { say "M1 gate failed before ath11k: MemAvailable=${mem:-unknown} KiB; need 37888 KiB"; return 1; }
+	if grep -q '^ath11k_ahb ' "$(path /proc/modules)" 2>/dev/null; then
+		say 'ath11k_ahb already owns/probed the radios; refusing a second datapath registration'
+		return 2
+	fi
+	set_state verifying
+	say "preflight passed: NSS.FW.12.2, M1=${mem} KiB, radios have not yet been probed"
+}
+
+verify() {
+	require_experiment_config || return 1
+	[ "$(wifi_param)" = 1 ] || { say 'ath11k nss_offload parameter is not 1'; return 1; }
+	grep -q '^ath11k_ahb ' "$(path /proc/modules)" 2>/dev/null || { say 'ath11k_ahb is not loaded'; return 1; }
+	[ "$(phy_count)" -eq 2 ] || { say 'expected two initialized PHYs'; return 1; }
+	local mem
+	mem="$(mem_available_kib)"
+	[ -n "$mem" ] && [ "$mem" -ge 16384 ] || { say "M2 gate failed: MemAvailable=${mem:-unknown} KiB; need 16384 KiB"; return 1; }
+	set_state initialized_waiting_for_traffic
+	say "both PHYs are present; M2=${mem} KiB"
+	say 'radio datapath activity is unverified until per-radio wifili counters advance under isolated traffic'
+}
+
+status() {
+	local fw mem state wifi_json evidence
+	local ipq_seen=0 qcn_seen=0
+	fw="$(nss_fw_version)"; mem="$(mem_available_kib)"
+	state="$(cat "$(state_file)" 2>/dev/null || echo unknown)"
+	wifi_json="$("$(path /usr/sbin/nss-status)" -j 2>/dev/null || true)"
+	evidence=none
+	printf '%s\n' "$wifi_json" | grep -Eq '"radio":"IPQ5018/0"[^}]*"(tx_sent|rx_delivered|rx_reaped)":([1-9][0-9]*)' && ipq_seen=1 || true
+	printf '%s\n' "$wifi_json" | grep -Eq '"radio":"QCN6122/0"[^}]*"(tx_sent|rx_delivered|rx_reaped)":([1-9][0-9]*)' && qcn_seen=1 || true
+	if [ "$ipq_seen" = 1 ] && [ "$qcn_seen" = 1 ]; then
+		evidence=both_radios_packets_seen_since_boot
+		state=verified_active_since_boot
+	elif [ "$(wifi_param)" = 1 ] && { [ "$ipq_seen" = 1 ] || [ "$qcn_seen" = 1 ]; }; then
+		evidence=some_radio_packets_seen_since_boot
+	fi
+	say "requested_wifi_offload=$(uci_get nss.general.wifi_offload)"
+	say "activation_mode=$(uci_get nss.general.wifi_activation)"
+	say "ath11k_nss_offload=$(wifi_param)"
+	say "nss_firmware=${fw:-unknown}"
+	say "wired_nss_started=$(grep -q started "$(path /sys/kernel/debug/qca-dwmac-nss/status)" 2>/dev/null && echo yes || echo no)"
+	say "phy_count=$(phy_count)"
+	say "MemAvailable_kib=${mem:-unknown}"
+	say "activation_state=$state"
+	say "datapath_evidence=$evidence"
+	say 'traffic evidence is cumulative since boot; counters do not prove a flow is active now'
+}
+
+diagnostics() {
+	local sw hw flowtables
+	status
+	say '--- NSS status JSON (ECM and wifili counters) ---'
+	"$(path /usr/sbin/nss-status)" -j 2>&1 || true
+	say '--- ECM and Linux flowtable ownership ---'
+	sw="$(uci_get firewall.@defaults[0].flow_offloading)"
+	hw="$(uci_get firewall.@defaults[0].flow_offloading_hw)"
+	say "uci_flow_offloading=${sw:-unset}"
+	say "uci_flow_offloading_hw=${hw:-unset}"
+	if command -v nft >/dev/null 2>&1; then
+		flowtables="$(nft list flowtables 2>/dev/null | awk '/^[[:space:]]*flowtable / { n++ } END { print n + 0 }')"
+		say "active_nft_flowtables=$flowtables"
+	else
+		say 'active_nft_flowtables=unavailable'
+	fi
+	say '--- Linux wireless netdev packet counters (host/exception path) ---'
+	local p n tx rx found=0
+	for p in "$(path /sys/class/net)"/*/phy80211; do
+		[ -e "$p" ] || continue
+		found=1
+		n="${p%/phy80211}"
+		n="${n##*/}"
+		tx="$(cat "$(path "/sys/class/net/$n/statistics/tx_packets")" 2>/dev/null || echo 0)"
+		rx="$(cat "$(path "/sys/class/net/$n/statistics/rx_packets")" 2>/dev/null || echo 0)"
+		say "$n linux_tx_packets=$tx linux_rx_packets=$rx (netdev totals; NSS mode may count exceptions only)"
+	done
+	[ "$found" = 1 ] || say '(no wireless netdev counters available)'
+	say '--- memory ---'
+	grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable|Slab):' "$(path /proc/meminfo)" 2>/dev/null || true
+	say '--- CPU and softirq snapshot ---'
+	sed -n '1,4p' "$(path /proc/stat)" 2>/dev/null || true
+	cat "$(path /proc/softirqs)" 2>/dev/null || true
+	say '--- Wi-Fi/NSS/Q6 interrupts ---'
+	grep -Ei 'ath11k|wcss|q6|nss|wifi|ce[0-9]' "$(path /proc/interrupts)" 2>/dev/null || true
+	say '--- ath11k TX resource diagnostics ---'
+	local f found=0
+	for f in "$(path /sys/kernel/debug/ath11k)"/*/tx_resource_stats; do
+		[ -r "$f" ] || continue
+		found=1
+		say "[$f]"
+		cat "$f"
+	done
+	[ "$found" = 1 ] || say '(tx_resource_stats unavailable)'
+	say '--- recent Wi-Fi/NSS/Q6 errors ---'
+	dmesg 2>/dev/null | grep -Ei 'ath11k|wifili|qmi|q6|remoteproc|nss|page allocation|out of memory|failed.*alloc|completion.*(error|fail)' | tail -100 || true
+}
+
+case "${1:-status}" in
+	prepare) prepare ;;
+	disable) disable ;;
+	flow-check) software_flowoffload_check ;;
+	boot-preflight) boot_preflight ;;
+	pbuf-check) pbuf_check ;;
+	verify) verify ;;
+	state) [ -n "${2:-}" ] || die 'state requires a value'; set_state "$2" ;;
+	status) status ;;
+	diagnostics) diagnostics ;;
+	*) die 'usage: nss-wifi-experiment {prepare|disable|flow-check|boot-preflight|pbuf-check|verify|state <value>|status|diagnostics}' ;;
+esac

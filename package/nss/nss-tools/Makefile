@@ -68,10 +68,12 @@ define Package/nss-tools-dwmac/description
  rtl8367s-nss, VTU from nss.general.vtu) and netifd runs the lan/wan VLANs on the eth0
  trunk. The 'nss' service arms the wired firmware plane before netifd and
  /usr/sbin/nss-dwmac-up layers ECM acceleration on top once the topology
- exists. Wi-Fi runs on the NSS path by default (ath11k built with NSS
+ exists. Wi-Fi offload is selected per board (ath11k built with NSS
  support; nss.general.wifi_offload=0 keeps it on the host). Disable with
  "uci set nss.general.enabled='0'" to stay on the host stack with the
- same topology.
+ same topology. The AX23 research build keeps Wi-Fi offload disabled unless
+ nss-wifi-experiment prepare is explicitly used after Stage 4a gates pass;
+ changes require reboot and are never applied by unloading Q6/ath11k live.
 endef
 
 define Package/nssqos
@@ -135,6 +137,7 @@ define Package/nss-tools-dwmac/install
 	$(INSTALL_BIN) ./files/nss-irq-affinity $(1)/usr/sbin/nss-irq-affinity
 	$(INSTALL_BIN) ./files/nss-dwmac-probe $(1)/usr/sbin/nss-dwmac-probe
 	$(INSTALL_BIN) ./files/nss-status $(1)/usr/sbin/nss-status
+	$(INSTALL_BIN) ./files/nss-wifi-experiment $(1)/usr/sbin/nss-wifi-experiment
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/nss-dwmac.init $(1)/etc/init.d/nss
 	$(INSTALL_DIR) $(1)/lib/nss

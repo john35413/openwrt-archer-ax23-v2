@@ -22,10 +22,10 @@
 # firmware data plane with ECM acceleration, or the plain stmmac host path.
 # A failed firmware arm degrades to the host path with the same topology.
 #
-# Wi-Fi offload is on by default (nss.general.wifi_offload='1', set on
-# first boot by nss-dwmac.defaults): ath11k is left to nss-dwmac-up and
-# loads after the arm. '0' keeps Wi-Fi on the host path; wired NSS
-# acceleration is the same either way.
+# Wi-Fi offload defaults are board-specific. On the AX23 it stays disabled
+# unless the reboot-only experimental gate is explicitly armed. Other boards
+# may defer ath11k to nss-dwmac-up when their UCI setting requests offload.
+# Host Wi-Fi and wired NSS use the same Ethernet topology.
 
 START=19
 USE_PROCD=1
@@ -69,6 +69,18 @@ wifi_load() {
 	if [ "$(uci -q get nss.general.wifi_autoload 2>/dev/null)" = "0" ]; then
 		logger -t nss "Wi-Fi autoload suppressed by nss.general.wifi_autoload=0"
 		return 0
+	fi
+
+	# On the AX23 experimental path, Wi-Fi must never fall back to an early
+	# host probe. The wired service reaches this function on switch, UCI, or
+	# NSS setup failures; loading ath11k here would bypass the post-arm M1 gate
+	# and could bind the radios before the controlled probe point. Fail closed
+	# and recover by selecting host mode in UCI and rebooting.
+	if [ "$(board_name)" = "tplink,archer-ax23-v2" ] &&
+	   [ "$(uci -q get nss.general.wifi_offload)" = "1" ] &&
+	   [ "$(uci -q get nss.general.wifi_activation)" = "experimental" ]; then
+		logger -p user.err -t nss "AX23 Wi-Fi NSS is armed; refusing an early host ath11k fallback before its probe gates"
+		return 1
 	fi
 
 	modprobe ath11k 2>/dev/null
@@ -282,6 +294,9 @@ start_service() {
 
 	wifi_offload="$(uci -q get nss.general.wifi_offload)"
 	[ "$wifi_offload" = "1" ] || wifi_offload=0
+	if [ "$(uci -q get nss.general.wifi_activation)" = experimental ] && [ "$wifi_offload" = 1 ]; then
+		/usr/sbin/nss-wifi-experiment state preparing || true
+	fi
 
 	if [ "$(uci -q get nss.general.enabled)" = "0" ]; then
 		logger -t nss "NSS bring-up disabled via uci (nss.general.enabled=0), staying on the host stack"

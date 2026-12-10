@@ -83,7 +83,21 @@ fi
 # init script). WIFI_DEFERRED is set when the service left it to us.
 WIFI_OFFLOAD="$(uci -q get nss.general.wifi_offload)" || WIFI_OFFLOAD=''
 [ "$WIFI_OFFLOAD" = "1" ] || WIFI_OFFLOAD=0
+WIFI_ACTIVATION="$(uci -q get nss.general.wifi_activation)" || WIFI_ACTIVATION=''
+WIFI_DEFERRED=0
 WIFI_LOADED_HERE=0
+WIFI_BOARD="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+
+# An old or manually preserved wifi_offload=1 must not bypass the AX23 gate.
+# Keep the stored value untouched but select the host datapath for this boot;
+# because nss-dwmac.init deferred ath11k based on the stored value, remember
+# that this process still has to load the bus driver itself.
+if [ "$WIFI_BOARD" = tplink,archer-ax23-v2 ] && [ "$WIFI_OFFLOAD" = 1 ] &&
+   [ "$WIFI_ACTIVATION" != experimental ]; then
+  echo "WARN: AX23 wifi_offload=1 is not armed; using host Wi-Fi for this boot"
+  WIFI_OFFLOAD=0
+  WIFI_DEFERRED=1
+fi
 
 # Size the firmware's packet-buffer pools. This has to happen after the arm,
 # because the sysctl handler DMA-maps through the core's struct device: the
@@ -120,8 +134,14 @@ pbuf_tune() {
 wifi_load_now() {
   local offload="$1"
 
-  [ "$WIFI_OFFLOAD" = "1" ] || return 0        # the service already loaded it
-  grep -q '^ath11k_ahb ' /proc/modules && return 0  # someone got there first
+  [ "$WIFI_OFFLOAD" = "1" ] || [ "$WIFI_DEFERRED" = 1 ] || return 0
+  if grep -q '^ath11k_ahb ' /proc/modules; then
+    if [ "$offload" = 1 ] && [ "$WIFI_ACTIVATION" = experimental ]; then
+      echo "ERROR: ath11k_ahb already probed; refusing duplicate/late NSS ownership - reboot with wifi_offload=0"
+      return 1
+    fi
+    return 0
+  fi
   # NB: the guard is on ath11k_ahb, not ath11k - the core module may be in
   # already (a service restart, or a build without this package); it is the
   # _ahb probe that binds the radios, so that is what must not happen twice.
@@ -130,9 +150,14 @@ wifi_load_now() {
   # host after the takeover did not happen. The script runs under 'set -e',
   # so every step here has to be unable to kill us before ath11k_ahb is
   # loaded - otherwise the board comes up with no radios at all (measured).
-  modprobe ath11k 2>/dev/null || true
+  if ! modprobe ath11k 2>/dev/null; then
+    [ "$WIFI_ACTIVATION" = experimental ] && { echo "ERROR: ath11k core failed to load"; return 1; }
+  fi
   if [ -w /sys/module/ath11k/parameters/nss_offload ]; then
-    echo "$offload" > /sys/module/ath11k/parameters/nss_offload
+    echo "$offload" > /sys/module/ath11k/parameters/nss_offload || {
+      [ "$WIFI_ACTIVATION" = experimental ] && { echo "ERROR: could not set ath11k nss_offload before radio probe"; return 1; }
+      offload=0
+    }
   elif [ "$offload" = 1 ]; then
     # The knob only exists when mac80211 was built with NSS support. Asking
     # for wifi_offload=1 against a build without it did nothing at all and
@@ -140,6 +165,7 @@ wifi_load_now() {
     # the offload was on (#249).
     echo "WARN: ath11k has no nss_offload parameter - Wi-Fi stays on the host path."
     echo "WARN: enable NSS offloading under Wireless drivers in menuconfig (CONFIG_ATH11K_NSS_SUPPORT), then: make package/kernel/mac80211/clean"
+    [ "$WIFI_ACTIVATION" = experimental ] && return 1
     offload=0
   fi
   # Ethernet frame mode, before the radios register: see wifi_load() in the
@@ -156,7 +182,29 @@ wifi_load_now() {
   if [ "$offload" = 1 ]; then
     pbuf_tune
   fi
-  modprobe ath11k_ahb 2>/dev/null || true
+  if [ "$WIFI_ACTIVATION" = experimental ] && [ "$offload" = 1 ]; then
+    /usr/sbin/nss-wifi-experiment pbuf-check || {
+      echo "ERROR: AX23 Wi-Fi NSS packet-buffer profile did not verify; ath11k was left unprobed"
+      return 1
+    }
+  fi
+  # Pool tuning can consume host-visible pages. Keep the 37 MiB M1 safety
+  # gate at the actual radio-probe boundary, after profile and pool setup,
+  # rather than relying only on the earlier service-level preflight.
+  if [ "$WIFI_ACTIVATION" = experimental ] && [ "$offload" = 1 ]; then
+    /usr/sbin/nss-wifi-experiment boot-preflight || {
+      /usr/sbin/nss-wifi-experiment state failed_preflight || true
+      echo "ERROR: Wi-Fi NSS M1/probe preflight failed after pool setup; Wi-Fi was left unprobed"
+      return 1
+    }
+  fi
+  if ! modprobe ath11k_ahb 2>/dev/null; then
+    [ "$WIFI_ACTIVATION" = experimental ] && { echo "ERROR: ath11k_ahb probe failed; reboot with wifi_offload=0 for recovery"; return 1; }
+  fi
+  if [ "$WIFI_ACTIVATION" = experimental ] && ! grep -q '^ath11k_ahb ' /proc/modules; then
+    echo "ERROR: ath11k_ahb did not remain loaded; reboot with wifi_offload=0 for recovery"
+    return 1
+  fi
   WIFI_LOADED_HERE=1
   # A PCIe radio (QCN9074/9024 on a board that has one) takes nss.enabled from
   # the module parameter at probe time too, so it has to be loaded here as
@@ -247,19 +295,41 @@ wifi_retry_down() {
 
 wifi_sync_netifd() {
   [ "$WIFI_LOADED_HERE" = 1 ] || return 0
+  if [ "$WIFI_ACTIVATION" = experimental ]; then
+    local r count=0
+    for r in $(radio_sections); do
+      [ "$(uci -q get "wireless.$r.disabled")" = 1 ] && continue
+      count=$((count + 1))
+    done
+    [ "$count" -eq 2 ] || {
+      echo "ERROR: experimental Wi-Fi NSS requires both AX23 radios enabled in the wireless configuration"
+      return 1
+    }
+  fi
   poll_until 20 wifi_settled && wifi_radios_up && return 0
   if wifi_netifd_stale; then
     echo "wireless config changed while the radios loaded - reloading netifd"
     ubus call network reload 2>/dev/null || true
+    if [ "$WIFI_ACTIVATION" = experimental ]; then
+      poll_until 30 wifi_radios_up || { echo "ERROR: both radios did not come up after netifd reload"; return 1; }
+    fi
     return 0
   fi
   poll_until 30 wifi_radios_quiet || echo "WARN: radios still missing or being set up after 30 s"
   wifi_retry_down
+  if [ "$WIFI_ACTIVATION" = experimental ]; then
+    wifi_radios_up || { echo "ERROR: both configured radios did not initialize; reboot with wifi_offload=0 for recovery"; return 1; }
+  fi
   return 0
 }
 
 fw_started() { grep -q started $GLUE_STATUS 2>/dev/null; }
 poll_until 15 fw_started || {
+  if [ "$WIFI_ACTIVATION" = experimental ] && [ "$WIFI_OFFLOAD" = 1 ]; then
+    /usr/sbin/nss-wifi-experiment state failed_firmware || true
+    echo "ERROR: Wi-Fi NSS experiment refused because NSS firmware did not start; Wi-Fi was left unloaded"
+    exit 1
+  fi
   echo "firmware takeover failed - staying on the host data path (same topology)"
   wifi_load_now 0
   wifi_sync_netifd
@@ -267,7 +337,21 @@ poll_until 15 fw_started || {
 }
 
 # The core is up: now ath11k can register wifili and get INITIALIZED.
-wifi_load_now 1
+if [ "$WIFI_ACTIVATION" = experimental ] && [ "$WIFI_OFFLOAD" = 1 ]; then
+  /usr/sbin/nss-wifi-experiment state armed || true
+  /usr/sbin/nss-wifi-experiment boot-preflight || {
+    /usr/sbin/nss-wifi-experiment state failed_preflight || true
+    echo "ERROR: Wi-Fi NSS activation gate failed; Wi-Fi was left unloaded"
+    exit 1
+  }
+  wifi_load_now 1 || {
+    /usr/sbin/nss-wifi-experiment state failed_probe || true
+    echo "ERROR: Wi-Fi NSS radio probe failed; reboot with wifi_offload=0 for recovery"
+    exit 1
+  }
+else
+  wifi_load_now "$WIFI_OFFLOAD"
+fi
 
 # On the Wi-Fi offload path the call above already did this; on every other
 # path wifi_load_now returned early and this is the only chance to size the
@@ -310,6 +394,14 @@ FWLOG="$(uci -q get nss.general.fw_logbuf)" || FWLOG=''
 ubus -t 20 wait_for network.interface 2>/dev/null
 have_bridge() { ls -d /sys/class/net/*/bridge >/dev/null 2>&1; }
 poll_until 15 have_bridge
+
+if [ "$WIFI_ACTIVATION" = experimental ]; then
+  /usr/sbin/nss-wifi-experiment flow-check || {
+    /usr/sbin/nss-wifi-experiment state failed_flow_ownership || true
+    echo "ERROR: an nft flowtable or software/hardware flow offload conflicts with ECM; Wi-Fi NSS may be initialized, but ECM was not loaded. Reboot with wifi_offload=0 before changing flow ownership"
+    exit 1
+  }
+fi
 
 modprobe ecm front_end_selection=1 2>/dev/null
 
@@ -438,4 +530,17 @@ for e in $(uci -q get nss.general.extra_ports); do
 done
 
 # Last, so nothing above waits on it (see wifi_sync_netifd).
-wifi_sync_netifd
+if ! wifi_sync_netifd; then
+  if [ "$WIFI_ACTIVATION" = experimental ]; then
+    /usr/sbin/nss-wifi-experiment state failed_radios || true
+    echo "ERROR: Wi-Fi NSS experiment failed radio initialization; reboot with wifi_offload=0 for recovery"
+    exit 1
+  fi
+fi
+if [ "$WIFI_ACTIVATION" = experimental ] && [ "$WIFI_OFFLOAD" = 1 ]; then
+  if ! /usr/sbin/nss-wifi-experiment verify; then
+    /usr/sbin/nss-wifi-experiment state failed_verification || true
+    echo "ERROR: Wi-Fi NSS experiment failed post-probe checks; do not unload ath11k live; reboot with wifi_offload=0"
+    exit 1
+  fi
+fi

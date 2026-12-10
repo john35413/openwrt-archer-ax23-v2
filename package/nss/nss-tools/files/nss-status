@@ -270,6 +270,17 @@ if [ "$wifi_offload" = 1 ] && [ -r "$DRV/wifili" ]; then
 	' "$DRV/wifili" 2>/dev/null)
 fi
 
+# nss_offload is the mode selected when ath11k registered; it is not proof
+# that wifili registered successfully or carried packets. Keep the kernel
+# parameter separate from the only datapath evidence this interface exposes:
+# non-zero per-PDEV wifili counters since boot. A zero row is not a failure
+# until controlled traffic has been sent to that radio.
+case "$wifi_offload" in
+	1) [ -n "$wifili_radios" ] && wifi_runtime_evidence=packets_seen_since_boot || wifi_runtime_evidence=nss_selected_no_packets_seen ;;
+	0) wifi_runtime_evidence=host_selected ;;
+	*) wifi_runtime_evidence=ath11k_not_loaded ;;
+esac
+
 nss_sqm_section
 sqm_sec=$NSS_SQM_SEC
 sqm_dev=$NSS_SQM_DEV
@@ -416,7 +427,7 @@ if [ "$JSON" = 1 ]; then
 	"heartbeat_pps":$heartbeat,"cores":$cjson,"ports":$pjson,"dsa_nodes":$dnjson,"dsa_ports":$djson,
 	"ecm":{"loaded":$ecm_loaded,"ipv4_accel":$ecm_v4,"ipv6_accel":$ecm_v6,"multicast_accel":$ecm_mc},
 	"modules":{"bridge_mgr":$bridge_mgr,"pppoe":$pppoe_mgr},
-	"wifi_offload":$wifi_offload,"wifili":$wjson,
+	"wifi_offload":$wifi_offload,"wifi_runtime_evidence":"$wifi_runtime_evidence","wifili":$wjson,
 	"mesh":{"configured":$mesh_cfg,"offloaded":$mesh_vdev,"fw_capable":$mesh_capable},
 	"kernel_log":{"warns":$kwarns,"oopses":$koops},
 	"sqm":{"enabled":$sqm_enabled,"active":$sqm_active,"device":"$sqm_dev","shaping_device":"$sqm_phys","lanes":$sqm_lanes,"igs":$ijson,
@@ -605,12 +616,19 @@ echo "  ECM:         loaded=$ecm_loaded, accelerated: $ecm_v4 IPv4 / $ecm_v6 IPv
 echo "  modules:     bridge-mgr=$bridge_mgr pppoe-mgr=$pppoe_mgr"
 case "$wifi_offload" in
 	1)  if [ "$mesh_cfg" = 1 ] && [ "$mesh_vdev" = 1 ]; then
-	        echo "  Wi-Fi:       NSS offload active (wifili, 802.11s mesh offloaded)"
-	    elif [ "$mesh_cfg" = 1 ]; then
-	        echo "  Wi-Fi:       NSS offload active (wifili; 802.11s mesh configured, not offloaded)"
+	        echo "  Wi-Fi:       NSS mode selected (ath11k nss_offload=1)"
 	    else
-	        echo "  Wi-Fi:       NSS offload active (wifili)"
-	    fi ;;
+	        echo "  Wi-Fi:       NSS mode selected (ath11k nss_offload=1)"
+	    fi
+	    if [ "$mesh_cfg" = 1 ] && [ "$mesh_vdev" = 1 ]; then
+	        echo "  mesh:        NSS vdev registration observed"
+	    elif [ "$mesh_cfg" = 1 ]; then
+	        echo "  mesh:        configured, not registered with NSS"
+	    fi
+	    case "$wifi_runtime_evidence" in
+	        packets_seen_since_boot) echo "               wifili per-PDEV packet counters are non-zero since boot; this is cumulative evidence, not a live rate" ;;
+	        *) echo "               no wifili packets observed since boot; NSS radio registration/datapath is not verified" ;;
+	    esac ;;
 	0)  if [ "$mesh_cfg" = 1 ] && [ "$mesh_capable" = 1 ]; then
 	        echo "  Wi-Fi:       host mode (mesh configured; firmware supports mesh offload - armed by nss-up)"
 	    elif [ "$mesh_cfg" = 1 ]; then
