@@ -103,8 +103,34 @@ class WifiAutoloadTests(unittest.TestCase):
                 self.assertNotIn("switch_to_trunk", calls)
                 self.assertNotIn("switch_to_8021q", calls)
 
+    def test_explicit_volatile_manual_clear_reaches_dwmac_start_gate_after_defaults_succeed(self):
+        # A successful uci-defaults run removes its script. Clearing only the
+        # volatile manual flag must then let explicit start reach topology
+        # setup; no UCI commit is needed or issued by the service.
+        source = DWMAC.read_text().replace("\r\n", "\n").replace(
+            "\t. /lib/nss/functions.sh", "\t:", 1
+        )
+        calls, rc = self.run_init(init=DWMAC, command="start_service",
+                                  manual_activation="0", enabled="1",
+                                  source_override=source, expect_success=False)
+        self.assertIn("switch_to_trunk", calls)
+        self.assertNotIn("manual diagnostic mode", calls)
+        self.assertEqual(rc, 1)  # instrumented topology helper deliberately refuses
+
+    def test_explicit_volatile_manual_clear_reaches_generic_nss_start_after_defaults_succeed(self):
+        # The ipq807x service uses the same manual gate. A missing successful
+        # defaults script plus manual_activation=0 must reach its module path.
+        source = INIT.read_text().replace("\r\n", "\n").replace(
+            "\t. /lib/nss/functions.sh", "\t:", 1
+        )
+        calls, _ = self.run_init(init=INIT, command="start_service",
+                                 manual_activation="0", enabled="1",
+                                 wifi_autoload=None, source_override=source)
+        self.assertIn("modprobe qca-ppe-nss", calls)
+        self.assertNotIn("manual diagnostic mode", calls)
+
     def test_negative_control_pending_defaults_without_guard_reaches_old_start_path(self):
-        guard = '\t[ ! -e /etc/uci-defaults/zz-stage4a-manual ] || return 0\n'
+        guard = '\t[ -e /etc/uci-defaults/zz-stage4a-manual ] && return 0\n'
         source = INIT.read_text().replace("\r\n", "\n").replace(guard, "", 1)
         calls, _ = self.run_init(init=INIT, command="start_service", manual_activation="0",
                                  enabled="0", wifi_autoload=None, pending_defaults=True,

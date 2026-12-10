@@ -36,10 +36,10 @@ FWM=/sys/kernel/debug/qca-dwmac-nss/fw_mask
 GLUE_STATUS=/sys/kernel/debug/qca-dwmac-nss/status
 
 manual_activation_enabled() {
-	# OpenWrt leaves a failed uci-defaults file in place. In this diagnostic
-	# image that pending file is a fail-closed marker: do not arm NSS if the
-	# one-shot manual configuration did not finish successfully.
-	[ ! -e /etc/uci-defaults/zz-stage4a-manual ] || return 0
+	# A successful uci-defaults script is removed; a failed one remains.
+	# Keep a pending script fail-closed, then let its explicit UCI setting
+	# control the operator's later volatile (uncommitted) activation request.
+	[ -e /etc/uci-defaults/zz-stage4a-manual ] && return 0
 	[ "$(uci -q get nss.general.manual_activation 2>/dev/null)" = "1" ]
 }
 
