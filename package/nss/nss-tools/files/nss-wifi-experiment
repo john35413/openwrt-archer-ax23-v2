@@ -26,6 +26,14 @@ phy_count() {
 	printf '%s\n' "$n"
 }
 state_file() { path /run/nss-wifi-experiment.state; }
+config_backup_file() { path /etc/nss/wifi-experiment-config.backup; }
+transition_lock() {
+	NSS_WIFI_LOCK="$(path /run/nss-wifi-experiment.lock)"
+	mkdir "$NSS_WIFI_LOCK" 2>/dev/null ||
+		die 'another Wi-Fi NSS configuration transition is active (or its volatile lock is stale); no change made'
+	trap 'rmdir "$NSS_WIFI_LOCK" 2>/dev/null || true' 0
+	trap 'exit 1' HUP INT TERM
+}
 set_state() {
 	local f tmp
 	f="$(state_file)"
@@ -139,21 +147,127 @@ pbuf_check() {
 	say 'AX23 IPQ5018 256 MiB pbuf values verified: extra=800000 high_water=16336 wifi_pool=0'
 }
 
+safe_config_value() {
+	case "$1" in
+		*[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+}
+
+save_prepare_config() {
+	local file tmp offload activation manual autoload
+	file="$(config_backup_file)"
+	[ ! -e "$file" ] || return 1
+	offload="$(uci_get nss.general.wifi_offload)"
+	activation="$(uci_get nss.general.wifi_activation)"
+	manual="$(uci_get nss.general.manual_activation)"
+	autoload="$(uci_get nss.general.wifi_autoload)"
+	[ "$offload" = 0 ] || return 1
+	case "$manual:$autoload" in
+		:|:0|:1|0:|0:0|0:1|1:|1:0|1:1) ;;
+		*) return 1 ;;
+	esac
+	[ -z "$activation" ] || safe_config_value "$activation" || return 1
+	tmp="$file.$$"
+	umask 077
+	{
+		printf 'version=1\n'
+		printf 'wifi_offload=%s\n' "$offload"
+		printf 'wifi_activation=%s\n' "${activation:-__unset__}"
+		printf 'manual_activation=%s\n' "${manual:-__unset__}"
+		printf 'wifi_autoload=%s\n' "${autoload:-__unset__}"
+	} > "$tmp" || { rm -f "$tmp"; return 1; }
+	chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+	mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+}
+
+saved_config_value() {
+	local key file count value
+	key="$1"
+	file="$(config_backup_file)"
+	[ -r "$file" ] || return 1
+	count="$(grep -c "^$key=" "$file" 2>/dev/null || true)"
+	[ "$count" = 1 ] || return 1
+	value="$(sed -n "s/^$key=//p" "$file")"
+	case "$key:$value" in
+		version:1|wifi_offload:0|wifi_offload:1|manual_activation:__unset__|manual_activation:0|manual_activation:1|wifi_autoload:__unset__|wifi_autoload:0|wifi_autoload:1|wifi_activation:__unset__) ;;
+		wifi_activation:*) safe_config_value "$value" || return 1 ;;
+		*) return 1 ;;
+	esac
+	printf '%s\n' "$value"
+}
+
+restore_saved_config() {
+	local file key option value current
+	file="$(config_backup_file)"
+	[ "$(saved_config_value version)" = 1 ] || return 1
+	for key in wifi_offload wifi_activation manual_activation wifi_autoload; do
+		value="$(saved_config_value "$key")" || return 1
+		case "$key" in
+			wifi_offload) option=wifi_offload ;;
+			wifi_activation) option=wifi_activation ;;
+			manual_activation) option=manual_activation ;;
+			wifi_autoload) option=wifi_autoload ;;
+		esac
+		if [ "$value" = __unset__ ]; then
+			if "$UCI" -q get "nss.general.$option" >/dev/null 2>&1; then
+				"$UCI" delete "nss.general.$option" || return 1
+			fi
+		else
+			"$UCI" set "nss.general.$option=$value" || return 1
+		fi
+	done
+	"$UCI" commit nss || return 1
+	# Do not discard the snapshot unless the committed values match it. This
+	# catches a failed delete/set or a storage error during rollback.
+	for key in wifi_offload wifi_activation manual_activation wifi_autoload; do
+		value="$(saved_config_value "$key")" || return 1
+		case "$key" in
+			wifi_offload) option=wifi_offload ;;
+			wifi_activation) option=wifi_activation ;;
+			manual_activation) option=manual_activation ;;
+			wifi_autoload) option=wifi_autoload ;;
+		esac
+		if [ "$value" = __unset__ ]; then
+			if "$UCI" -q get "nss.general.$option" >/dev/null 2>&1; then
+				return 1
+			fi
+		else
+			current="$("$UCI" -q get "nss.general.$option")" || return 1
+			[ "$current" = "$value" ] || return 1
+		fi
+	done
+	rm -f "$file" || return 1
+}
+
+saved_config_valid() {
+	local key
+	[ "$(saved_config_value version 2>/dev/null || true)" = 1 ] || return 1
+	for key in wifi_offload wifi_activation manual_activation wifi_autoload; do
+		saved_config_value "$key" >/dev/null 2>&1 || return 1
+	done
+}
+
 restore_prepare_config() {
-	local old_offload="$1" old_activation="$2"
-	"$UCI" set "nss.general.wifi_offload=$old_offload" || true
-	if [ -n "$old_activation" ]; then
-		"$UCI" set "nss.general.wifi_activation=$old_activation" || true
-	else
-		"$UCI" delete nss.general.wifi_activation 2>/dev/null || true
+	if restore_saved_config; then
+		return 0
 	fi
-	"$UCI" commit nss || true
+	say 'WARNING: activation settings could not be fully restored; keep the config backup and reboot to the known host-Wi-Fi configuration'
+	return 1
 }
 
 prepare() {
-	local old_offload old_activation mem
+	local mem
+	[ "$(board)" = 'tplink,archer-ax23-v2' ] || die 'prepare is scoped to the AX23 v2; no configuration changed'
+	transition_lock
+	[ ! -e "$(path /etc/uci-defaults/zz-stage4a-manual)" ] ||
+		die 'Stage 4a manual defaults are still pending; they would override the requested next-boot mode'
 	if [ "$(uci_get nss.general.wifi_offload)" = 1 ] &&
 	   [ "$(uci_get nss.general.wifi_activation)" = experimental ]; then
+		[ "$(uci_get nss.general.manual_activation)" = 0 ] &&
+		[ "$(uci_get nss.general.wifi_autoload)" = 1 ] ||
+			die 'partial Wi-Fi NSS arm state; run disable before preparing again'
+		saved_config_valid ||
+			die 'Wi-Fi NSS is armed without a valid saved configuration; run disable to select host Wi-Fi or restore settings manually'
 		say 'already prepared; reboot is still required'
 		return 0
 	fi
@@ -170,22 +284,29 @@ prepare() {
 	[ "$(phy_count)" -eq 2 ] || die 'both baseline radios are not initialized; no configuration changed'
 	mem="$(mem_available_kib)"
 	[ -n "$mem" ] && [ "$mem" -ge 16384 ] || die 'current MemAvailable is below the 16 MiB diagnostic floor; no configuration changed'
-	old_offload="$(uci_get nss.general.wifi_offload)"
-	old_activation="$(uci_get nss.general.wifi_activation)"
+	save_prepare_config || die 'could not preserve the current Wi-Fi NSS/autoload settings; no configuration changed'
 	if ! "$UCI" set nss.general.wifi_offload=1; then
-		restore_prepare_config "$old_offload" "$old_activation"
+		restore_prepare_config || true
 		die 'could not stage Wi-Fi NSS setting; restored prior UCI values where possible'
 	fi
 	if ! "$UCI" set nss.general.wifi_activation=experimental; then
-		restore_prepare_config "$old_offload" "$old_activation"
+		restore_prepare_config || true
 		die 'could not stage experimental activation marker; restored prior UCI values where possible'
 	fi
+	# The Stage 4a RAM-test defaults intentionally keep NSS manual and Wi-Fi
+	# autoload disabled. This explicit operator command is the arm operation for
+	# the *next* boot, so set both gates only after all preflight checks pass.
+	if ! "$UCI" set nss.general.manual_activation=0 ||
+	   ! "$UCI" set nss.general.wifi_autoload=1; then
+		restore_prepare_config || true
+		die 'could not stage explicit NSS/Wi-Fi autoload; restored prior UCI values where possible'
+	fi
 	if ! "$UCI" commit nss; then
-		restore_prepare_config "$old_offload" "$old_activation"
+		restore_prepare_config || true
 		die 'UCI commit failed; restored the previous Wi-Fi activation values where possible'
 	fi
 	if ! set_state reboot-required; then
-		restore_prepare_config "$old_offload" "$old_activation"
+		restore_prepare_config || true
 		die 'could not record reboot-required state; restored the previous Wi-Fi activation values where possible'
 	fi
 	say 'prepared: Wi-Fi NSS is still inactive in this running kernel'
@@ -195,11 +316,16 @@ prepare() {
 
 disable() {
 	[ "$(board)" = 'tplink,archer-ax23-v2' ] || die 'disable is scoped to the AX23 v2 experimental image; no configuration changed'
-	"$UCI" set nss.general.wifi_offload=0
-	"$UCI" delete nss.general.wifi_activation 2>/dev/null || true
-	"$UCI" commit nss || die 'could not commit host-Wi-Fi recovery configuration'
+	transition_lock
+	if [ -e "$(config_backup_file)" ]; then
+		restore_saved_config || die 'could not restore the preserved pre-experiment UCI settings; backup remains available for recovery'
+	else
+		"$UCI" set nss.general.wifi_offload=0
+		"$UCI" delete nss.general.wifi_activation 2>/dev/null || true
+		"$UCI" commit nss || die 'could not commit host-Wi-Fi recovery configuration'
+	fi
 	set_state reboot-required
-	say 'host Wi-Fi selected for the next boot; no live module transition was attempted'
+	say 'pre-experiment NSS/autoload settings restored for the next boot; no live module transition was attempted'
 	say 'reboot required; NSS/Q6 ath11k teardown is intentionally not attempted'
 }
 
