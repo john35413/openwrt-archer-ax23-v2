@@ -156,7 +156,10 @@ def gate(work, orig, ramtest, root=None, bindir=None, baseline=True):
     if baseline:
         args += ["--baseline-dts", CAND / "baseline.dts"]
     r = run(args)
-    return r.returncode, r.stdout
+    output = r.stdout
+    if r.stderr:
+        output += "\n[stderr]\n" + r.stderr
+    return r.returncode, output
 
 
 with tempfile.TemporaryDirectory() as d:
