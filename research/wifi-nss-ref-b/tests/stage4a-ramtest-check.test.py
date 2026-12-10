@@ -48,6 +48,47 @@ class Stage4aRootfsGateTests(unittest.TestCase):
             checker.ath11k_early_userspace_load_safety(root)
         return list(checker.FAIL)
 
+    def make_wifi_defaults(self, root, later):
+        defaults = root / "etc/uci-defaults"
+        defaults.mkdir(parents=True, exist_ok=True)
+        (root / "etc/config").mkdir(parents=True, exist_ok=True)
+        (defaults / "98z-ax23-wifi-default").write_text(
+            "if [ \"$(board_name)\" = 'tplink,archer-ax23-v2' ]; then\n"
+            "  uci -q set nss.general.wifi_offload='0'\nfi\n"
+        )
+        (defaults / "99-nss-topology").write_text(
+            "if [ -z \"$(uci -q get nss.general.wifi_offload)\" ]; then\n"
+            "  uci -q set nss.general.wifi_offload='1'\nfi\n"
+        )
+        (defaults / "zz-stage4a-manual").write_text(later)
+
+    def check_wifi_default(self, root):
+        return checker.wifi_offload_default(root)[0]
+
+    def test_wifi_default_allows_explicit_safe_zero_setter(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_wifi_defaults(root, "uci -q set nss.general.wifi_offload='0'\n")
+            self.assertTrue(self.check_wifi_default(root))
+
+    def test_wifi_default_rejects_unconditional_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_wifi_defaults(root, "uci -q set nss.general.wifi_offload='1'\n")
+            self.assertFalse(self.check_wifi_default(root))
+
+    def test_wifi_default_rejects_unconditional_variable(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_wifi_defaults(root, "uci -q set nss.general.wifi_offload=\"$value\"\n")
+            self.assertFalse(self.check_wifi_default(root))
+
+    def test_wifi_default_rejects_unquoted_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_wifi_defaults(root, "uci -q set nss.general.wifi_offload=1\n")
+            self.assertFalse(self.check_wifi_default(root))
+
     def test_valid_ax23_without_pci_module_passes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

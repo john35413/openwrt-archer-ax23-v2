@@ -100,6 +100,11 @@ def fill_only(text):
     for i, line in enumerate(lines):
         if not SETS.search(line) or line.lstrip().startswith("#"):
             continue
+        # A later explicit disable is safe and must not be mistaken for an
+        # unconditional enable/override. Keep the match exact: values such as
+        # 1, $variable, or an unquoted 1 remain subject to the fill-only rules.
+        if SET0.match(line):
+            continue
         if line.lstrip().startswith(GUARD_SAME_LINE):
             continue
         prev = next((l.strip() for l in reversed(lines[:i]) if l.strip()), "")
