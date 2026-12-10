@@ -396,21 +396,41 @@ have_bridge() { ls -d /sys/class/net/*/bridge >/dev/null 2>&1; }
 poll_until 15 have_bridge
 
 if [ "$WIFI_ACTIVATION" = experimental ]; then
-  /usr/sbin/nss-wifi-experiment flow-check || {
+  /usr/sbin/nss-wifi-experiment flow-arm || {
     /usr/sbin/nss-wifi-experiment state failed_flow_ownership || true
-    echo "ERROR: an nft flowtable or software/hardware flow offload conflicts with ECM; Wi-Fi NSS may be initialized, but ECM was not loaded. Reboot with wifi_offload=0 before changing flow ownership"
+    echo "ERROR: ECM flow ownership could not be safely reserved; Wi-Fi NSS may be initialized, but ECM was not loaded. Reboot with wifi_offload=0 before changing flow ownership"
     exit 1
   }
 fi
 
-modprobe ecm front_end_selection=1 2>/dev/null
+if ! modprobe ecm front_end_selection=1 2>/dev/null; then
+  if [ "$WIFI_ACTIVATION" = experimental ]; then
+    /usr/sbin/nss-wifi-experiment state failed_ecm || true
+    echo "ERROR: ECM module did not load after flow ownership was reserved; do not treat Wi-Fi NSS as active; reboot with wifi_offload=0"
+    exit 1
+  fi
+fi
 
 # Accelerate from the first packet of a flow instead of the default
 # sampling delay - same tuning as the ipq807x plane.
 ecm_ready() { [ -w /sys/kernel/debug/ecm/ecm_classifier_default/accel_delay_pkts ]; }
-poll_until 15 ecm_ready &&
-  echo 1 > /sys/kernel/debug/ecm/ecm_classifier_default/accel_delay_pkts ||
+if poll_until 15 ecm_ready; then
+  if ! echo 1 > /sys/kernel/debug/ecm/ecm_classifier_default/accel_delay_pkts; then
+    if [ "$WIFI_ACTIVATION" = experimental ]; then
+      /usr/sbin/nss-wifi-experiment state failed_ecm || true
+      echo "ERROR: ECM classifier is present but could not be configured; reboot with wifi_offload=0"
+      exit 1
+    fi
+    echo "WARN: could not configure ECM classifier acceleration delay"
+  fi
+else
+  if [ "$WIFI_ACTIVATION" = experimental ]; then
+    /usr/sbin/nss-wifi-experiment state failed_ecm || true
+    echo "ERROR: ECM did not reach its ready state after flow ownership was reserved; reboot with wifi_offload=0"
+    exit 1
+  fi
   echo "WARN: ECM did not come up (no ecm_classifier_default in debugfs)"
+fi
 
 # The PPPoE manager only learns sessions that are created after it loads,
 # and netifd has had the session up since long before this point (measured
