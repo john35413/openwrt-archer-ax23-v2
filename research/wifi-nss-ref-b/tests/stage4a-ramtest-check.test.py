@@ -214,7 +214,7 @@ class Stage4aRootfsGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             init = NSS_INIT.read_text().replace(
-                "\t[ ! -e /etc/uci-defaults/zz-stage4a-manual ] || return 0\n", "", 1
+                "\t[ -e /etc/uci-defaults/zz-stage4a-manual ] && return 0\n", "", 1
             )
             self.make_root(root, init=init)
             self.assertTrue(any("UCI-default overlay is pending" in f for f in self.check_root(root)))
@@ -322,7 +322,9 @@ class Stage4aRootfsGateTests(unittest.TestCase):
             uci.chmod(0o755)
             env = os.environ.copy()
             env.update(PATH=f"{bindir}{os.pathsep}{env['PATH']}", CALLS=str(calls), FAIL_SET="0")
-            result = subprocess.run([shell, "-c", '. "$1"', "sh", str(OVERLAY)], env=env,
+            overlay = root / "zz-stage4a-manual"
+            overlay.write_text(OVERLAY.read_text().replace("\r\n", "\n"))
+            result = subprocess.run([shell, "-c", '. "$1"', "sh", str(overlay)], env=env,
                                     capture_output=True, text=True)
             self.assertEqual(0, result.returncode, result.stderr)
             logged = calls.read_text()
