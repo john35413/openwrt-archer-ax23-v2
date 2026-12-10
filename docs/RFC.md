@@ -1,6 +1,6 @@
 # RFC: Safe Persistent NAND Flashing, A/B Boot Slots, Watchdog, and Recovery (TP-Link Archer AX23 v2 / AX21 v5)
 
-Status: Validated on physical hardware (`v0.6` through `v0.7-4`, OpenWrt Linux `6.18.55`)
+Status: Validated on physical hardware (v0.6 through v0.8-1-beta, OpenWrt Linux 6.18.55)
 
 Target hardware: TP-Link Archer AX23 v2 (Qualcomm IPQ5018 + QCN6122, 256 MiB RAM, 128 MiB SPI-NAND, Realtek `RTL8367S` family C `0x6367` or `RTL8367S-VB` family D `0x6642` over 2.5G HSGMII).
 
@@ -42,7 +42,7 @@ Confirmed by disassembling `do_bootipq` in the router's `appsbl.bin`: if the act
 ### 2.4 Real `ath11k` RAM footprint on 256 MiB
 `ath11k_ahb` allocates DMA rings and pre-posts RX SKBs during kernel probe, even when Wi-Fi is `disabled='1'` in UCI. With our low-memory patches (`fw_mem_mode=2`, `DP_TX_COMP_RING_SIZE_LOWMEM=4096`), `+7 MiB` safe reserved-memory reclaim, and `vm.min_free_kbytes=8192`, physical hardware stays at 62-65 MiB available RAM in steady state with both Wi-Fi 6 radios, LuCI, and SSH active (verified in a 19.5-hour burn-in with 0 OOM kills and 0 leaks).
 
-> Note: For up-to-date side-by-side RAM figures across `v0.7-4` + PR #7 (Mixed-Control, ~65-70 MiB), the wired-only `v0.8-beta` NSS pre-release (~40 MiB), and stock TP-Link `v1.1.2` (~70 MiB on QSDK 11.4), see the [tested versions comparison table in `README.md`](../README.md#tested-versions-ram-and-throughput-comparison).
+> Note: For up-to-date side-by-side RAM figures across v0.7-4 + PR #7 (Mixed-Control, ~65-70 MiB), the wired-only `nss` branch (v0.8-beta / v0.8-1-beta, ~40-48 MiB available, still comfortably above the watchdog's 25 MiB threshold), and stock TP-Link v1.1.2 (~70 MiB on QSDK 11.4), see the [tested versions comparison table in `README.md`](../README.md#tested-versions-ram-and-throughput-comparison).
 
 ## 3. Boot watchdog (included since `v0.6`)
 
@@ -55,7 +55,7 @@ How it works:
   2. It checks four live health conditions: `br-lan` up (`ubus`/`jsonfilter`), `dropbear` listening on port 22 (`/proc/net/tcp{,6}`), `uhttpd`/LuCI answering on `http://127.0.0.1/` (`uclient-fetch`), and `MemAvailable >= 25600 kB` (25 MiB).
   3. If all four stay healthy for `STABLE_REQUIRED=30s` continuously (or if you run `ax23-confirm-boot` manually over SSH), it writes `/etc/ax23-boot-confirmed` to the overlay and disarms itself for future boots. On hardware, auto-confirmation completes in about 85 seconds.
   4. If the checks do not pass before 300 seconds, it flips `tp_boot_idx` back to the previous slot via `fw_setenv` (guarded with `trap '' TERM HUP INT`) and reboots into the working firmware.
-- Known limit: because it runs in userspace, it cannot run if the kernel panics before `/init`. HTTP recovery and UART cover that case.
+- Known limits: because the watchdog runs in userspace with a 300 s window, it cannot fire if the kernel panics before `/init` or if the board enters an early reset loop (for example, resetting every ~17-20 s before LAN comes up, as observed during the experimental `v0.8.1-alpha1` trial). TP-Link HTTP recovery and UART cover both cases.
 
 Useful commands once booted into OpenWrt:
 ```sh
@@ -82,6 +82,7 @@ ax23-confirm-boot --reset
      3. Release Reset.
      4. Set a static IP on your PC connected to a LAN port in `192.168.0.x` (for example `192.168.0.10/24`). There is no DHCP server in recovery mode.
      5. Open `http://192.168.0.1/` and upload an official TP-Link signed `.bin` firmware image (HTTP recovery verifies TP-Link's RSA signature in software, so it only accepts official stock `.bin` files).
+     6. Note on A/B slots (verified on physical hardware): TP-Link HTTP recovery writes the stock firmware into **Slot 0 (`rootfs` / `mtd11`)** and sets `tp_boot_idx=0`, leaving Slot 1 (`rootfs_1` / `mtd12`) untouched.
 4. UART / TFTP: lets you boot `initramfs-uImage.itb` in RAM without touching NAND and inspect boot logs live.
 
 ## 5. Step-by-step installation via UART + TFTP (recommended)
@@ -165,10 +166,11 @@ echo "Flashing $IMG ($IMG_SIZE bytes) to $MTD_TARGET (next slot: $NEXT_SLOT)"
 ubiformat "$MTD_TARGET" -y -f "$IMG" -S "$IMG_SIZE"
 ```
 
-Optional readback verification before switching slots (delete the `.ubi` in `/tmp` first to free RAM, or stream straight to your PC):
+Optional readback verification before switching slots (compute the exact eraseblock count from `IMG_SIZE`, delete the `.ubi` in `/tmp` first to free RAM, or stream straight to your PC):
 ```sh
+EB_COUNT=$(( (IMG_SIZE + 131071) / 131072 ))
 rm -f "$IMG"
-dd if="$MTD_TARGET" of=/tmp/readback.ubi bs=131072 count=110
+dd if="$MTD_TARGET" of=/tmp/readback.ubi bs=131072 count="$EB_COUNT"
 ```
 Copy `/tmp/readback.ubi` to your PC (`scp -O root@192.168.1.1:/tmp/readback.ubi .`), delete `/tmp/readback.ubi`, and compare the SHA-256 of `vol-kernel.ubifs` and `vol-rootfs.ubifs` extracted via `ubireader_extract_images` against the original `.ubi`. Raw `dd` hashes will differ because of UBI EC/VID headers, which is expected.
 
@@ -191,7 +193,7 @@ Note for flashing from an existing stock root shell without TFTP: the same `ubif
 The boot watchdog has been included since `v0.6`, but native A/B `sysupgrade` support (`/lib/upgrade/platform.sh`, following `mercusys,mr80x-v2`) was added in **`v0.7`**.
 
 - If you are running `v0.6`, do not run `sysupgrade`. Upgrade to `v0.7+` by flashing the inactive slot with `ubiformat`.
-- From `v0.7` onward, `sysupgrade` works natively (validated on hardware across `v0.7` -> `v0.7-1` -> `v0.7-2` -> `v0.7-3` -> `v0.7-4` with `Keep settings`). It writes to the inactive slot, preserves the current slot as fallback, and only updates `tp_boot_idx` after flashing succeeds.
+- From v0.7 onward, `sysupgrade` works natively (validated on hardware across v0.7 -> v0.7-1 -> v0.7-2 -> v0.7-3 -> v0.7-4 -> v0.8-beta -> v0.8-1-beta with `Keep settings`). It writes to the inactive slot, preserves the current slot as fallback, and only updates `tp_boot_idx` after flashing succeeds.
 
 Via LuCI (`System -> Backup / Flash Firmware`) or CLI:
 ```sh
