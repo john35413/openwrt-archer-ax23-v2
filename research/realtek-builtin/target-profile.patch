@@ -1,6 +1,7 @@
 --- a/target/linux/qualcommax/image/ipq50xx.mk
 +++ b/target/linux/qualcommax/image/ipq50xx.mk
-@@ -297,6 +297,5 @@ define Device/tplink_archer-ax23-v2
+@@ -296,7 +296,6 @@ define Device/tplink_archer-ax23-v2
+ 	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 \
  		ipq-wifi-tplink_archer-ax23-v2 \
  		ax23-radio \
  		kmod-ledtrig-network \
