@@ -100,7 +100,22 @@ GUARD_IF = 'if [ -z "$(uci -q get nss.general.wifi_offload)" ]; then'
 def fill_only(text):
     """True if every wifi_offload setter only fills an empty value."""
     lines = text.splitlines()
+    # Track shell if/else scope. The pinned NSS topology has a nested board
+    # selection inside an outer "if unset" guard: its AX23 arm sets 0 and its
+    # other-board arm sets 1. Both are safe because neither runs after 98z has
+    # initialized the option. A line-adjacent check misses that nesting.
+    guards = []
     for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("if ") and re.search(r";\s*then\s*$", stripped):
+            guards.append([stripped == GUARD_IF, True])
+        elif stripped == "else" or stripped.startswith("elif "):
+            if guards:
+                guards[-1][1] = False
+        elif stripped == "fi" or stripped.startswith("fi #"):
+            if guards:
+                guards.pop()
+
         if not SETS.search(line) or line.lstrip().startswith("#"):
             continue
         # A later explicit disable is safe and must not be mistaken for an
@@ -110,8 +125,7 @@ def fill_only(text):
             continue
         if line.lstrip().startswith(GUARD_SAME_LINE):
             continue
-        prev = next((l.strip() for l in reversed(lines[:i]) if l.strip()), "")
-        if prev == GUARD_IF:
+        if any(is_fill_guard and in_then for is_fill_guard, in_then in guards):
             continue
         return False
     return True

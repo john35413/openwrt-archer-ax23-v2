@@ -77,6 +77,34 @@ class Stage4aRootfsGateTests(unittest.TestCase):
             self.make_wifi_defaults(root, "uci set nss.general.wifi_offload='0'\n")
             self.assertTrue(self.check_wifi_default(root))
 
+    def test_wifi_default_allows_nested_board_default_behind_empty_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            topology = (
+                'if [ -z "$(uci -q get nss.general.wifi_offload)" ]; then\n'
+                '  if [ "$(board_name)" = tplink,archer-ax23-v2 ]; then\n'
+                "    uci set nss.general.wifi_offload='0'\n"
+                "  else\n"
+                "    uci set nss.general.wifi_offload='1'\n"
+                "  fi\n"
+                "fi\n"
+            )
+            self.make_wifi_defaults(root, topology)
+            self.assertTrue(self.check_wifi_default(root))
+
+    def test_wifi_default_rejects_assignment_in_empty_guard_else_branch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            later = (
+                'if [ -z "$(uci -q get nss.general.wifi_offload)" ]; then\n'
+                "  :\n"
+                "else\n"
+                "  uci -q set nss.general.wifi_offload='1'\n"
+                "fi\n"
+            )
+            self.make_wifi_defaults(root, later)
+            self.assertFalse(self.check_wifi_default(root))
+
     def test_wifi_default_rejects_unconditional_one(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
