@@ -27,7 +27,7 @@ mkdir -p "$root/bin" "$root/tmp/sysinfo" "$root/etc/nss" \
 	"$root/proc" "$root/proc/sys/dev/nss/n2hcfg" "$root/sys/module/ath11k/parameters" \
 	"$root/sys/kernel/debug/qca-dwmac-nss" "$root/sys/class/ieee80211/phy0" \
 	"$root/sys/class/ieee80211/phy1" "$root/lib/nss" "$root/usr/sbin" \
-	"$root/run" "$root/sys/kernel/debug/ath11k/ahb0/"
+	"$root/run" "$root/var/run" "$root/sys/kernel/debug/ath11k/ahb0/"
 mkdir -p "$root/sys/firmware/devicetree/base/soc@0/nss@40000000"
 : > "$root/sys/firmware/devicetree/base/soc@0/nss@40000000/qcom,wlanredirect-enabled"
 : > "$root/sys/firmware/devicetree/base/soc@0/nss@40000000/qcom,wlan-dataplane-offload-enabled"
@@ -52,6 +52,9 @@ cmd="$1"; shift
 case "$cmd" in
 get)
 	awk -F= -v key="$1" '$1 == key {sub(/^[^=]*=/, ""); print; found=1; exit} END {if (!found) exit 1}' "$db"
+	;;
+show)
+	awk -F= '/^firewall\..*=include$/ {print}' "$db"
 	;;
 set)
 	key="${1%%=*}"; value="${1#*=}"
@@ -106,6 +109,7 @@ else
 fi
 EOF
 chmod +x "$root/usr/sbin/nss-status"
+printf 'NSS_ECM_FLOW_OWNER=/run/nss-ecm-flow-owner\nguarded_start_locked() {\nserialized_restart() {\n' > "$root/usr/sbin/fw4"
 PATH="$root/bin:$PATH"
 export PATH NSS_WIFI_ROOT="$root"
 
@@ -287,6 +291,38 @@ out="$(NSS_TEST_NFT_FLOWTABLES=1 run prepare || true)"
 check 'active nft flowtable blocks activation' 1 "$(echo "$out" | grep -c 'active nft flowtables detected')"
 check 'active nft flowtable refusal leaves Wi-Fi disabled' 1 "$(grep -c '^nss.general.wifi_offload=0$' "$uci_file")"
 
+out="$(NSS_TEST_NFT_FLOWTABLES=1 run flow-arm || true)"
+check 'flow-arm refuses a live fw4 flowtable under the shared lock' 1 "$(echo "$out" | grep -c 'incompatible or could not be verified under the firewall lock')"
+check 'flow-arm conflict creates no persistent reservation' 0 "$(test -e "$root/run/nss-ecm-flow-owner" && echo 1 || echo 0)"
+check 'flow-arm conflict preserves user flow-offload config' 0 "$(grep -c '^firewall.@defaults\[0\].flow_offloading=1$' "$uci_file" || true)"
+
+reset_config
+set_runtime
+check 'flow-arm accepts a clear fw4 state' 0 "$(exit_code flow-arm)"
+check 'flow-arm creates a volatile owner reservation' 1 "$(test -e "$root/run/nss-ecm-flow-owner" && echo 1 || echo 0)"
+check 'flow-arm is idempotent for a clear owner state' 0 "$(exit_code flow-arm)"
+printf 'firewall.@defaults[0].flow_offloading=1\n' >> "$uci_file"
+out="$(run flow-arm || true)"
+check 'flow-arm refuses later UCI flow-offload enablement' 1 "$(echo "$out" | grep -c 'software flow offloading must be disabled')"
+check 'late flow-offload setting is preserved' 1 "$(grep -c '^firewall.@defaults\[0\].flow_offloading=1$' "$uci_file")"
+
+reset_config
+set_runtime
+rm -f "$root/run/nss-ecm-flow-owner"
+printf 'firewall.custom=include\nfirewall.custom.type=script\n' >> "$uci_file"
+out="$(run flow-arm || true)"
+check 'flow-arm refuses a configured script include' 1 "$(echo "$out" | grep -c 'type=script and may bypass ECM ownership')"
+check 'script include refusal creates no reservation' 0 "$(test -e "$root/run/nss-ecm-flow-owner" && echo 1 || echo 0)"
+
+reset_config
+set_runtime
+rm -f "$root/run/nss-ecm-flow-owner"
+mv "$root/usr/sbin/fw4" "$root/usr/sbin/fw4.unpatched"
+out="$(run flow-arm || true)"
+check 'flow-arm refuses missing fw4 guard support' 1 "$(echo "$out" | grep -c 'pinned firewall4 ECM flowtable guard is not installed')"
+check 'missing fw4 guard creates no owner reservation' 0 "$(test -e "$root/run/nss-ecm-flow-owner" && echo 1 || echo 0)"
+mv "$root/usr/sbin/fw4.unpatched" "$root/usr/sbin/fw4"
+
 reset_config
 set_runtime
 sed -i 's/^nss.general.wifi_offload=0$/nss.general.wifi_offload=1/' "$uci_file"
@@ -402,9 +438,12 @@ check 'AHB loader accepts the deferred host fallback' 1 "$(grep -F -c '[ "$WIFI_
 check 'service uses the effective selected Wi-Fi mode' 1 "$(grep -F -c 'wifi_load_now "$WIFI_OFFLOAD"' "$up")"
 check 'unarmed AX23 request no longer takes the old no-radio exit' 0 "$(grep -F -c 'requires the explicit experimental prepare path; Wi-Fi was left unloaded' "$up" || true)"
 check 'activation tool contains no live ath11k or Q6 unload' 0 "$(grep -Eic 'rmmod.*(ath11k|q6|wcss)|modprobe -r.*(ath11k|q6|wcss)' "$here/../package/nss/nss-tools/files/nss-wifi-experiment" || true)"
-flow_check_line="$(grep -n 'nss-wifi-experiment flow-check' "$up" | head -1 | cut -d: -f1)"
+flow_check_line="$(grep -n 'nss-wifi-experiment flow-arm' "$up" | head -1 | cut -d: -f1)"
 ecm_line="$(grep -n 'modprobe ecm front_end_selection=1' "$up" | head -1 | cut -d: -f1)"
-check 'late flow-ownership check runs before ECM registration' 1 "$([ -n "$flow_check_line" ] && [ "$flow_check_line" -lt "$ecm_line" ] && echo 1 || echo 0)"
+check 'locked ECM flow-owner reservation runs before ECM registration' 1 "$([ -n "$flow_check_line" ] && [ "$flow_check_line" -lt "$ecm_line" ] && echo 1 || echo 0)"
+check 'module-load, readiness, and configuration failures record failed_ecm' 3 "$(grep -F -c 'state failed_ecm' "$up")"
+check 'ECM module failure is not reported as active' 1 "$(grep -F -c 'do not treat Wi-Fi NSS as active' "$up")"
+check 'ECM readiness is checked before experimental success checks' 1 "$(grep -F -c 'poll_until 15 ecm_ready' "$up")"
 
 printf '\n%d checks; failures=%d\n' "$checks" "$fail"
 [ "$fail" -eq 0 ]

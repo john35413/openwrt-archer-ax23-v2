@@ -49,6 +49,11 @@ if cmd == 'get':
     key = args[1]
     if key not in state: raise SystemExit(1)
     print(state[key])
+elif cmd == 'show':
+    package = args[1] if len(args) > 1 else ''
+    for key, value in state.items():
+        if key.startswith(package + '.') and key.count('.') == package.count('.') + 1 and value == 'include':
+            print(f'{key}=include')
 elif cmd == 'set':
     key, value = args[1].split('=', 1)
     state[key] = value
@@ -91,6 +96,10 @@ print(Path(sys.argv[-1]).read_bytes().hex(), end='')
         )
         self.mkdir("lib/nss")
         self.mkdir("run")
+        self.write(
+            "usr/sbin/fw4",
+            "NSS_ECM_FLOW_OWNER=/run/nss-ecm-flow-owner\nguarded_start_locked() {\nserialized_restart() {\n",
+        )
         (self.path("lib/nss/functions.sh")).write_text(
             "nss_fw_version() { echo NSS.FW.12.2-156-MP.R; }\n"
         )
@@ -359,7 +368,8 @@ print(Path(sys.argv[-1]).read_bytes().hex(), end='')
         self.assertIn("activation_state=ownership_conflict_or_unverified_reboot_required", result.stdout)
         self.assertIn("datapath_evidence=both_radios_packets_seen_since_boot", result.stdout)
         self.assertIn("no live rollback is attempted", result.stdout)
-        self.assertIn("point-in-time check only", result.stdout)
+        self.assertIn("the guard serializes fw4 start/reload/restart", result.stdout)
+        self.assertIn("direct nft commands can bypass it", result.stdout)
         self.assertNotIn("activation_state=verified_active_since_boot", result.stdout)
 
     def test_enabled_software_flow_offload_downgrades_status(self):

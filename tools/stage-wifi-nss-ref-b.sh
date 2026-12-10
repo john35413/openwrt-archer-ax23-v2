@@ -23,6 +23,17 @@ here=$(dirname "$(realpath "$0")")/../research/wifi-nss-ref-b
 test "$(git -C "$core" rev-parse HEAD)" = 98b1185d039344553aaf8270d0661cfad4f0a54d
 test "$(git -C "$ref" rev-parse HEAD)" = 13b4ecfdaf944be08f4bc467b88ef5744e155f4d
 
+# Wi-Fi NSS/ECM requires fw4 to serialize flowtable changes against owner
+# activation. Stage the project-local patch here as well as in prepare-openwrt,
+# and fail if this OpenWrt base does not contain the exact audited fw4 source.
+repo_root=$(realpath "$here/../..")
+fw4_mk="$core/package/network/config/firewall4/Makefile"
+fw4_patch="$repo_root/package/patches/firewall4/100-nss-ecm-flowtable-guard.patch"
+grep -Fqx 'PKG_SOURCE_VERSION:=b6e5157527d361f99ad52eaa6da273cb0f2dfd59' "$fw4_mk"
+test -s "$fw4_patch"
+mkdir -p "$core/package/network/config/firewall4/patches"
+cp "$fw4_patch" "$core/package/network/config/firewall4/patches/"
+
 dst="$core/package/kernel/mac80211"
 src="$ref/package/kernel/mac80211"
 test -d "$dst/patches/ath11k" && test -f "$src/Makefile"

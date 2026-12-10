@@ -41,3 +41,13 @@ for pkg in package/kernel/qca-dsa-nss package/kernel/qca-dwmac-nss package/kerne
 		cp -R "$port/$pkg" "$(dirname "$pkg")/"
 	fi
 done
+
+# The experimental Wi-Fi NSS path requires fw4 to serialize flowtable changes
+# against ECM activation. Pin the exact OpenWrt firewall4 source revision and
+# stage the project-local patch only on this research build path.
+fw4_mk=package/network/config/firewall4/Makefile
+fw4_patch="$port/package/patches/firewall4/100-nss-ecm-flowtable-guard.patch"
+grep -Fqx 'PKG_SOURCE_VERSION:=b6e5157527d361f99ad52eaa6da273cb0f2dfd59' "$fw4_mk"
+test -s "$fw4_patch"
+mkdir -p package/network/config/firewall4/patches
+cp "$fw4_patch" package/network/config/firewall4/patches/

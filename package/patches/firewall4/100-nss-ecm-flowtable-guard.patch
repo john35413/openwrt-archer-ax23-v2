@@ -1,0 +1,217 @@
+--- a/root/sbin/fw4
++++ b/root/sbin/fw4
+@@ -5,6 +5,7 @@
+ MAIN=/usr/share/firewall4/main.uc
+ LOCK=/var/run/fw4.lock
+ STATE=/var/run/fw4.state
++NSS_ECM_FLOW_OWNER=/run/nss-ecm-flow-owner
+ VERBOSE=
+ 
+ [ -e /dev/stdin ] && STDIN=/dev/stdin || STDIN=/proc/self/fd/0
+@@ -16,28 +17,133 @@
+ 	exit 1
+ }
+ 
++# Serialize experimental Wi-Fi NSS/ECM flow ownership with fw4's lock.
++# Direct nft commands and administrative changes outside fw4 remain outside
++# this guard; a volatile reservation keeps supported fw4 service paths safe.
++nss_ecm_script_include_check() {
++	local includes section type
++	NSS_ECM_CONFLICT_REASON='could not verify fw4 include ownership'
++	command -v uci >/dev/null 2>&1 || return 1
++	includes="$(uci -q show firewall 2>/dev/null)" || return 1
++	for section in $(printf '%s\n' "$includes" | sed -n 's/^firewall\.\([^.=]*\)=include$/\1/p'); do
++		type="$(uci -q get "firewall.$section.type" 2>/dev/null)" || type=''
++		if [ "$type" = script ]; then
++			NSS_ECM_CONFLICT_REASON='a firewall type=script include can issue unguarded nft changes'
++			return 1
++		fi
++	done
++	return 0
++}
++
++nss_ecm_flowtable_conflict() {
++	local ruleset="$1" live
++	NSS_ECM_CONFLICT_REASON='could not verify fw4 flow ownership'
++	nss_ecm_script_include_check || return 1
++	live="$(nft list flowtables 2>/dev/null)" || return 1
++	if printf '%s\n%s\n' "$ruleset" "$live" |
++		awk '/(^|[[:space:]])flowtable[[:space:]]/ { found = 1 }
++		     END { exit !found }'; then
++		NSS_ECM_CONFLICT_REASON='an active or configured nft flowtable bypasses ECM classification'
++		return 1
++	fi
++	return 0
++}
++
++restore_nss_guard_state() {
++	local backup="$1"
++	rm -f "$STATE"
++	[ -z "$backup" ] || mv "$backup" "$STATE"
++}
++
++start_unlocked() {
++	case "$1" in
++		start)
++			[ ! -f "$STATE" ] || die "The fw4 firewall appears to be already loaded."
++		;;
++		reload)
++			[ -f "$STATE" ] || die "The fw4 firewall does not appear to be loaded."
++			rm -f "$STATE"
++		;;
++	esac
++	ACTION=start utpl -S "$MAIN" | nft $VERBOSE -f "$STDIN"
++	ACTION=includes utpl -S "$MAIN"
++}
++
++stop_unlocked() {
++	nft delete table inet fw4
++	rm -f "$STATE"
++}
++
++flush_unlocked() {
++	local dummy family table
++	nft list tables | while read dummy family table; do
++		nft delete table "$family" "$table"
++	done
++	rm -f "$STATE"
++}
++
++guarded_start_locked() {
++	local action="$1" backup ruleset
++	backup=
++	case "$action" in
++		start)
++			[ ! -f "$STATE" ] || die "The fw4 firewall appears to be already loaded."
++		;;
++		reload)
++			[ -f "$STATE" ] || die "The fw4 firewall does not appear to be loaded."
++			backup="$STATE.nss-guard.$$"
++			mv "$STATE" "$backup" || die "Unable to preserve fw4 state before guarded reload."
++		;;
++		restart)
++			if [ -f "$STATE" ]; then
++				backup="$STATE.nss-guard.$$"
++				mv "$STATE" "$backup" || die "Unable to preserve fw4 state before guarded restart."
++			fi
++		;;
++	esac
++
++	ruleset="$(ACTION=start utpl -S "$MAIN")" || {
++		restore_nss_guard_state "$backup"
++		die "Unable to render guarded fw4 ruleset."
++	}
++	if ! nss_ecm_flowtable_conflict "$ruleset"; then
++		restore_nss_guard_state "$backup"
++		die "NSS ECM owns flow acceleration; refusing fw4 change: $NSS_ECM_CONFLICT_REASON. Reboot into host Wi-Fi mode before changing flow ownership."
++	fi
++	if [ "$action" = restart ] && ! printf '%s\n' "$ruleset" | nft $VERBOSE -c -f "$STDIN"; then
++		restore_nss_guard_state "$backup"
++		die "The rendered ruleset contains errors, not doing guarded firewall restart."
++	fi
++	if ! printf '%s\n' "$ruleset" | nft $VERBOSE -f "$STDIN"; then
++		restore_nss_guard_state "$backup"
++		die "Unable to apply guarded fw4 ruleset; previous firewall state was preserved where possible."
++	fi
++	rm -f "$backup"
++	ACTION=includes utpl -S "$MAIN"
++}
++
+ start() {
+ 	{
+ 		flock -x 1000
+-
+-		case "$1" in
+-			start)
+-				[ -f $STATE ] && die "The fw4 firewall appears to be already loaded."
+-			;;
+-			reload)
+-				[ ! -f $STATE ] && die "The fw4 firewall does not appear to be loaded."
+-
+-				# Delete state to force reloading ubus state
+-				rm -f $STATE
+-			;;
+-		esac
+-
+-		ACTION=start \
+-			utpl -S $MAIN | nft $VERBOSE -f $STDIN
+-
+-		ACTION=includes \
+-			utpl -S $MAIN
+-	} 1000>$LOCK
++		if [ -e "$NSS_ECM_FLOW_OWNER" ]; then
++			guarded_start_locked "$1"
++		else
++			start_unlocked "$1"
++		fi
++	} 1000>"$LOCK"
++}
++
++serialized_restart() {
++	{
++		flock -x 1000
++		if [ -e "$NSS_ECM_FLOW_OWNER" ]; then
++			guarded_start_locked restart
++		else
++			QUIET=1 print | nft $VERBOSE -c -f "$STDIN" || die "The rendered ruleset contains errors, not doing firewall restart."
++			stop_unlocked || rm -f "$STATE"
++			start_unlocked start
++		fi
++	} 1000>"$LOCK"
+ }
+ 
+ print() {
+@@ -48,29 +154,27 @@
+ stop() {
+ 	{
+ 		flock -x 1000
+-
+-		nft delete table inet fw4
+-		rm -f $STATE
+-
+-	} 1000>$LOCK
++		[ ! -e "$NSS_ECM_FLOW_OWNER" ] || die "NSS ECM flow ownership is armed; refusing fw4 stop. Reboot with wifi_offload=0 before changing ownership."
++		stop_unlocked
++	} 1000>"$LOCK"
+ }
+ 
+ flush() {
+ 	{
+ 		flock -x 1000
+-
+-		local dummy family table
+-		nft list tables | while read dummy family table; do
+-			nft delete table "$family" "$table"
+-		done
+-
+-		rm -f $STATE
+-	} 1000>$LOCK
++		[ ! -e "$NSS_ECM_FLOW_OWNER" ] || die "NSS ECM flow ownership is armed; refusing fw4 flush. Reboot with wifi_offload=0 before changing ownership."
++		flush_unlocked
++	} 1000>"$LOCK"
+ }
+ 
+ reload_sets() {
+-	ACTION=reload-sets \
+-		flock -x $LOCK utpl -S $MAIN | nft $VERBOSE -f $STDIN
++	{
++		flock -x 1000
++		if [ -e "$NSS_ECM_FLOW_OWNER" ] && ! nss_ecm_script_include_check; then
++			die "NSS ECM owns flow acceleration; refusing reload-sets: $NSS_ECM_CONFLICT_REASON."
++		fi
++		ACTION=reload-sets utpl -S "$MAIN" | nft $VERBOSE -f "$STDIN"
++	} 1000>"$LOCK"
+ }
+ 
+ lookup() {
+@@ -105,9 +209,7 @@
+ 		flush
+ 	;;
+ 	restart)
+-		QUIET=1 print | nft ${VERBOSE} -c -f $STDIN || die "The rendered ruleset contains errors, not doing firewall restart."
+-		stop || rm -f $STATE
+-		start
++		serialized_restart
+ 	;;
+ 	check)
+ 		if [ -n "$QUIET" ]; then
