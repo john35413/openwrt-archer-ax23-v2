@@ -361,10 +361,17 @@ verify() {
 }
 
 status() {
-	local fw mem state wifi_json evidence
+	local fw mem state wifi_json evidence flow_ownership requested nss_mode
 	local ipq_seen=0 qcn_seen=0
 	fw="$(nss_fw_version)"; mem="$(mem_available_kib)"
 	state="$(cat "$(state_file)" 2>/dev/null || echo unknown)"
+	requested="$(uci_get nss.general.wifi_offload)"
+	nss_mode="$(wifi_param)"
+	if software_flowoffload_check >/dev/null 2>&1; then
+		flow_ownership=clear
+	else
+		flow_ownership=conflict_or_unverified
+	fi
 	wifi_json="$("$(path /usr/sbin/nss-status)" -j 2>/dev/null || true)"
 	evidence=none
 	printf '%s\n' "$wifi_json" | grep -Eq '"radio":"IPQ5018/0"[^}]*"(tx_sent|rx_delivered|rx_reaped)":([1-9][0-9]*)' && ipq_seen=1 || true
@@ -375,9 +382,13 @@ status() {
 	elif [ "$(wifi_param)" = 1 ] && { [ "$ipq_seen" = 1 ] || [ "$qcn_seen" = 1 ]; }; then
 		evidence=some_radio_packets_seen_since_boot
 	fi
-	say "requested_wifi_offload=$(uci_get nss.general.wifi_offload)"
+	if [ "$flow_ownership" != clear ] && { [ "$requested" = 1 ] || [ "$nss_mode" = 1 ] || [ "$evidence" != none ]; }; then
+		state=ownership_conflict_or_unverified_reboot_required
+	fi
+	say "requested_wifi_offload=${requested:-unset}"
 	say "activation_mode=$(uci_get nss.general.wifi_activation)"
-	say "ath11k_nss_offload=$(wifi_param)"
+	say "ath11k_nss_offload=${nss_mode:-unknown}"
+	say "ecm_flow_ownership=$flow_ownership"
 	say "nss_firmware=${fw:-unknown}"
 	say "wired_nss_started=$(grep -q started "$(path /sys/kernel/debug/qca-dwmac-nss/status)" 2>/dev/null && echo yes || echo no)"
 	say "phy_count=$(phy_count)"
@@ -385,6 +396,8 @@ status() {
 	say "activation_state=$state"
 	say "datapath_evidence=$evidence"
 	say 'traffic evidence is cumulative since boot; counters do not prove a flow is active now'
+	[ "$state" != ownership_conflict_or_unverified_reboot_required ] ||
+		say 'flow ownership is unsafe or could not be verified; no live rollback is attempted; restore the known host mode and reboot'
 }
 
 diagnostics() {
