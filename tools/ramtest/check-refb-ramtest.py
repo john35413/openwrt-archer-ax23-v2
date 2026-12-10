@@ -20,7 +20,7 @@ Exit 0 only if every check passes:
      none of the three is built in or autoloaded from modules.d,
      modules-boot.d or an early-userspace/hotplug/udev MODALIAS module-loader
      hook (excluding the separately gate-checked NSS init service); firmware links
-     and ATH_DEBUG strings are valid; Wi-Fi offload and firewall software flow
+     and the ATH_DEBUG module symbol is present; Wi-Fi offload and firewall software flow
      offload remain disabled by default.
   D. --bin (the build's bin directory): no installable image exists
      (sysupgrade, factory, squashfs, ubifs, .ubi, .img, .bin, .trx, .chk;
@@ -36,7 +36,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CANDIDATE_CHECK = HERE.parents[1] / "research" / "wifi-nss-ref-b" / "dts-candidate" / "check-candidate.py"
-DEBUG_STRINGS = (b"mem seg type %d size %d", b"req mem_seg[%d] %pad %u %u")
+# Exported only by the ATH_DEBUG implementation in the pinned mac80211 tree.
+# QMI/debug text strings can remain in non-debug objects and are not a reliable
+# build-configuration discriminator.
+ATH_DEBUG_MARKER = b"__ath11k_dbg"
 LINKS = ("IPQ5018/hw1.0/q6_fw.mbn", "IPQ5018/hw1.0/m3_fw.mbn", "QCN6122/hw1.0/m3_fw.mbn")
 INSTALLABLE = r"(sysupgrade|factory|squashfs|ubifs|\.ubi$|\.ubifs$|\.img$|\.img\.gz$|\.bin$|\.trx$|\.chk$)"
 FAIL = []
@@ -88,7 +91,7 @@ def part_b(dtc, ramtest, baseline):
         check(r.returncode == 0, "B. RAM-test DTB passes the candidate-A gate (check-candidate.py --layout=a)")
 
 
-SET0 = re.compile(r"^\s*uci -q set nss\.general\.wifi_offload='0'\s*$", re.M)
+SET0 = re.compile(r"^\s*uci\s+(?:-q\s+)?set nss\.general\.wifi_offload='0'\s*$", re.M)
 SETS = re.compile(r"uci (?:-q )?set nss\.general\.wifi_offload=")
 GUARD_SAME_LINE = '[ -n "$(uci -q get nss.general.wifi_offload)" ] ||'
 GUARD_IF = 'if [ -z "$(uci -q get nss.general.wifi_offload)" ]; then'
@@ -299,8 +302,8 @@ def part_c(root):
                     f"{' (target present)' if good else ''}")
     kos = list(root.glob("lib/modules/*/ath11k.ko"))
     data = kos[0].read_bytes() if len(kos) == 1 else b""
-    check(len(kos) == 1 and all(s in data for s in DEBUG_STRINGS),
-          f"C. ath11k.ko is the ATH_DEBUG build (QMI mem-request strings present; modules found {len(kos)})")
+    check(len(kos) == 1 and ATH_DEBUG_MARKER in data,
+          f"C. ath11k.ko is the ATH_DEBUG build (__ath11k_dbg export present; modules found {len(kos)})")
     check(*wifi_offload_default(root))
     fwc = root / "etc" / "config" / "firewall"
     flow = fwc.is_file() and re.search(r"option\s+flow_offloading(_hw)?\s+'?1'?", fwc.read_text())

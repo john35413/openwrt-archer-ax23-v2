@@ -71,10 +71,22 @@ class Stage4aRootfsGateTests(unittest.TestCase):
             self.make_wifi_defaults(root, "uci -q set nss.general.wifi_offload='0'\n")
             self.assertTrue(self.check_wifi_default(root))
 
+    def test_wifi_default_allows_explicit_safe_zero_setter_without_quiet_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_wifi_defaults(root, "uci set nss.general.wifi_offload='0'\n")
+            self.assertTrue(self.check_wifi_default(root))
+
     def test_wifi_default_rejects_unconditional_one(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.make_wifi_defaults(root, "uci -q set nss.general.wifi_offload='1'\n")
+            self.assertFalse(self.check_wifi_default(root))
+
+    def test_wifi_default_rejects_unconditional_one_without_quiet_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_wifi_defaults(root, "uci set nss.general.wifi_offload='1'\n")
             self.assertFalse(self.check_wifi_default(root))
 
     def test_wifi_default_rejects_unconditional_variable(self):
