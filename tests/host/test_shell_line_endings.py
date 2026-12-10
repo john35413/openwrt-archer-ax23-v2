@@ -23,6 +23,24 @@ class ShellLineEndingTests(unittest.TestCase):
                 self.assertNotIn(b"\r", data, f"{relative} contains CR bytes")
                 self.assertTrue(data.startswith(b"#!"), f"{relative} has no shebang")
 
+    def test_packaged_shell_entrypoints_use_lf(self):
+        for directory in (
+            ROOT / "package/ax23-radio/files",
+            ROOT / "package/nss/nss-tools/files",
+        ):
+            for path in directory.iterdir():
+                data = path.read_bytes()
+                if data.startswith(b"#!"):
+                    with self.subTest(path=path.relative_to(ROOT)):
+                        self.assertNotIn(b"\r", data, "shell entrypoint contains CR bytes")
+
+    def test_build_config_fragments_use_lf(self):
+        for path in (ROOT / "configs").glob("*.fragment"):
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertNotIn(b"\r", path.read_bytes(), "config fragment contains CR bytes")
+        overlay = ROOT / "tools/ramtest/overlays/stage4a/zz-stage4a-manual"
+        self.assertNotIn(b"\r", overlay.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
