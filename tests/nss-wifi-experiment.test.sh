@@ -20,7 +20,7 @@ check() {
 		fail=1
 	fi
 }
-run() { NSS_WIFI_ROOT="$root" NSS_TEST_FW_VERSION="${NSS_TEST_FW_VERSION:-NSS.FW.12.2-156-MP.R}" sh "$script" "$@" 2>&1; }
+run() { NSS_WIFI_ROOT="$root" NSS_TEST_FW_VERSION="${NSS_TEST_FW_VERSION:-NSS.FW.12.2-156-MP.R}" NSS_TEST_STATE_WRITE_FAIL="${NSS_TEST_STATE_WRITE_FAIL:-0}" sh "$script" "$@" 2>&1; }
 exit_code() { if run "$@" >/dev/null 2>&1; then printf '0'; else printf '%s' "$?"; fi; }
 uci_file="$root/tmp/uci.db"
 mkdir -p "$root/bin" "$root/tmp/sysinfo" "$root/etc/nss" \
@@ -85,6 +85,18 @@ fi
 EOF
 chmod +x "$root/bin/uci"
 chmod +x "$root/bin/nft"
+cat > "$root/bin/mv" <<'EOF'
+#!/bin/sh
+last=''
+for arg do last="$arg"; done
+case "$last" in
+*/nss-wifi-experiment.state)
+	[ "${NSS_TEST_STATE_WRITE_FAIL:-0}" = 1 ] && exit 1
+	;;
+esac
+exec /bin/mv "$@"
+EOF
+chmod +x "$root/bin/mv"
 cat > "$root/usr/sbin/nss-status" <<'EOF'
 #!/bin/sh
 if [ -r "${NSS_WIFI_ROOT:?}/tmp/status.json" ]; then
@@ -216,17 +228,18 @@ out="$(NSS_TEST_COMMIT_FAIL=1 run prepare || true)"
 check 'UCI commit failure is reported' 1 "$(printf '%s\n' "$out" | grep -c 'UCI commit failed')"
 check 'commit failure restores Wi-Fi offload' 1 "$(grep -c '^nss.general.wifi_offload=0$' "$uci_file")"
 check 'commit failure restores the prior activation value' 1 "$(grep -c '^nss.general.wifi_activation=previous-mode$' "$uci_file")"
+check 'failed rollback retains the saved configuration for recovery' 1 "$(test -f "$root/etc/nss/wifi-experiment-config.backup" && echo 1 || echo 0)"
 rm -f "$root/tmp/uci-set-failure-consumed"
 
 reset_config
-mv "$root/run" "$root/run.saved"
-: > "$root/run"
+rm -f "$root/etc/nss/wifi-experiment-config.backup" "$root/run/nss-wifi-experiment.state"
+NSS_TEST_STATE_WRITE_FAIL=1
+export NSS_TEST_STATE_WRITE_FAIL
 out="$(run prepare || true)"
+unset NSS_TEST_STATE_WRITE_FAIL
 check 'state-file failure is reported after UCI commit' 1 "$(printf '%s\n' "$out" | grep -c 'could not record reboot-required state')"
 check 'state-file failure rolls back committed Wi-Fi offload' 1 "$(grep -c '^nss.general.wifi_offload=0$' "$uci_file")"
 check 'state-file failure leaves no experimental marker' 0 "$(grep -c '^nss.general.wifi_activation=' "$uci_file" || true)"
-rm -f "$root/run"
-mv "$root/run.saved" "$root/run"
 
 reset_config
 set_runtime
