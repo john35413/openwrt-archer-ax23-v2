@@ -8,7 +8,34 @@ import tempfile
 
 
 def extract(source, name):
-    return re.search(r"(?m)^[^\n]*\b" + name + r"\([^;{]+\)\n\{.*?^\}", source, re.S).group(0)
+    match = re.search(r"(?m)^[^\n]*\b" + name + r"\([^;{]+\)\n\{.*?^\}", source, re.S)
+    return match.group(0) if match else None
+
+
+def check_inline_idr(source, tx):
+    """Validate the backports-7.2 form where IDR reservation is inline in TX."""
+    ordered = (
+        "find_first_zero_bit(tx_ring->idrs, DP_TX_IDR_SIZE(ab))",
+        "idr >= DP_TX_IDR_SIZE(ab)",
+        "tx_ring->tx_idr_full++",
+        "ab->soc_stats.tx_err.idr_na[tcl_ring_id]++",
+        "return -ENOSPC",
+        "set_bit(idr, tx_ring->idrs)",
+        "tx_ring->idr_pool[idr].buf = skb",
+        "tx_ring->tx_ids_used++",
+        "tx_ring->tx_ids_peak = max(tx_ring->tx_ids_peak, tx_ring->tx_ids_used)",
+    )
+    positions = []
+    cursor = 0
+    for item in ordered:
+        pos = tx.find(item, cursor)
+        assert pos >= 0, f"inline IDR source marker missing or out of order: {item}"
+        positions.append(pos)
+        cursor = pos + len(item)
+    assert source.count("clear_bit(msdu_id, tx_ring->idrs)") >= 3, \
+        "completion/drop cleanup no longer clears reserved TX IDs"
+    assert source.count("tx_ring->tx_ids_used--") >= 3, \
+        "completion/drop cleanup no longer balances pending TX ID count"
 
 
 def publication_events(tx):
@@ -119,15 +146,24 @@ def main():
     args = parser.parse_args()
     source = args.dp_tx.read_text()
     tx = extract(source, "ath11k_dp_tx")
+    if tx is None:
+        raise SystemExit("missing driver definition: ath11k_dp_tx")
     events = publication_events(tx)
     scenario = STUBS
+    inline_idr = False
     if not args.expect_publication_race:
-        scenario += extract(source, "ath11k_dp_tx_idr_alloc")
-        scenario += extract(source, "ath11k_dp_tx_idr_remove")
-        scenario += SCENARIOS
+        alloc = extract(source, "ath11k_dp_tx_idr_alloc")
+        remove = extract(source, "ath11k_dp_tx_idr_remove")
+        if alloc and remove:
+            scenario += alloc + remove + SCENARIOS
+            ring_check = "rings();\n"
+        else:
+            check_inline_idr(source, tx)
+            inline_idr = True
+            ring_check = ""
     scenario += "\nint main(void) {\n"
     if not args.expect_publication_race:
-        scenario += "rings();\n"
+        scenario += ring_check
     scenario += events + "\nassert(!skb_live && !pending); return 0; }\n"
     with tempfile.TemporaryDirectory() as work:
         source_path = Path(work, "test.c")
@@ -140,7 +176,10 @@ def main():
         print("PASS baseline allows completion before accounting")
     else:
         assert result.returncode == 0, result.stderr
-        print("PASS IDR exhaustion, allocator failure, cleanup, two rings and immediate completion")
+        if inline_idr:
+            print("PASS compiled source IDR bounds/accounting markers and completion-order model")
+        else:
+            print("PASS IDR exhaustion, allocator failure, cleanup, two rings and immediate completion")
 
 
 if __name__ == "__main__":

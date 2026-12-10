@@ -18,6 +18,7 @@ def function(source, name):
 STUBS = r"""
 #include <assert.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,12 @@ typedef unsigned int u32;
 enum { DP_LINK_DESC_BANKS_MAX=8, DP_LINK_DESC_ALLOC_SIZE_THRESH=2097152,
        HAL_LINK_DESC_ALIGN=128, GFP_KERNEL=0, HAL_WBM_IDLE_LINK=1,
        HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX=8,
-       DP_TX_COMP_RING_SIZE_LOWMEM=4096, DP_TX_COMP_RING_SIZE=32768 };
+       DP_TX_COMP_RING_SIZE_LOWMEM=4096 };
+#define DP_TX_COMP_RING_SIZE(ab) 4096
+#define DP_TX_IDR_SIZE(ab) 4096
+#define DP_TCL_NUM_RING_MAX 3
+#define ATH11K_DBG_DP_TX 0
+struct idr_entry { int id; void *buf; };
 struct dp_link_desc_bank {
     void *vaddr, *vaddr_unaligned;
     uintptr_t paddr, paddr_unaligned;
@@ -37,6 +43,7 @@ struct hal_wbm_release_ring { char bytes[32]; };
 struct ath11k_base;
 struct ath11k_dp {
     struct ath11k_base *ab;
+    bool host_tx_allocated;
     struct dp_link_desc_bank link_desc_banks[DP_LINK_DESC_BANKS_MAX];
     struct dp_srng wbm_idle_ring;
     u32 tx_comp_ring_size, reo_cmd_cache_flush_count;
@@ -53,6 +60,7 @@ struct ath11k_base {
     struct ath11k_dp dp;
     struct { struct hal_srng srng_list[1]; } hal;
     struct { int fw_mem_mode; struct hal_params { int num_tx_rings; } *hal_params; } hw_params;
+    struct { bool enabled; } nss;
 };
 #define PTR_ALIGN(p, a) ((void *)(((uintptr_t)(p)+(a)-1) & ~(uintptr_t)((a)-1)))
 #define INIT_LIST_HEAD(p) ((void)0)
@@ -60,6 +68,7 @@ struct ath11k_base {
 #define idr_init(p) ((void)0)
 #define atomic_set(p, value) (*(p) = (value))
 #define ath11k_warn(...) ((void)0)
+#define ath11k_dbg(...) ((void)0)
 #define ath11k_hal_tx_set_dscp_tid_map(...) ((void)0)
 static int allocations, outstanding, fail_at, fail_link, idle, common;
 static void *allocate(void) {
@@ -73,7 +82,9 @@ static void release(void *p) { assert(p && outstanding > 0); free(p); --outstand
 #define dma_alloc_coherent(dev, sz, addr, flags) allocate()
 #define dma_free_coherent(dev, sz, ptr, addr) release(ptr)
 #define kmalloc(sz, flags) allocate()
-#define kfree(ptr) release(ptr)
+#define kfree(ptr) do { if (ptr) release(ptr); } while (0)
+static int nss_256m;
+static int ath11k_nss_256m_enabled(struct ath11k_base *ab) { (void)ab; return nss_256m; }
 static int ath11k_wbm_idle_ring_setup(struct ath11k_base *ab, u32 *count) {
     assert(!idle); idle=1; *count=1; return 0;
 }
@@ -116,6 +127,14 @@ int main(void) {
         assert(ath11k_dp_alloc(&ab) == -ENOMEM && !idle && !common && !outstanding);
         for (int i=0; i<3; ++i) assert(!ab.dp.tx_ring[i].tx_status);
     }
+    nss_256m=1;
+    allocations=0; fail_at=0;
+    assert(ath11k_dp_alloc(&ab) == 0 && !ab.dp.host_tx_allocated);
+    for (int i=0; i<3; ++i) assert(!ab.dp.tx_ring[i].tx_status);
+    ath11k_dp_srng_common_cleanup(&ab);
+    ath11k_dp_link_desc_cleanup(&ab, ab.dp.link_desc_banks,
+                                HAL_WBM_IDLE_LINK, &ab.dp.wbm_idle_ring);
+    assert(!idle && !common && !outstanding);
     puts("PASS actual driver allocation functions preserve pool ownership and unwind partial startup");
     return 0;
 }
