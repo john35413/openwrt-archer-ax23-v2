@@ -67,6 +67,42 @@ class Stage4aRootfsGateTests(unittest.TestCase):
 
     def test_ath_debug_symbol_check_rejects_non_elf_module(self):
         self.assertFalse(checker.elf_has_defined_symbol(b"not an ELF module", "__ath11k_dbg"))
+        self.assertFalse(checker.elf_has_defined_symbol(b"not an ELF module", "__ath11k_dbg",
+                                                        allow_local_function=True))
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("objcopy"), "host cc and objcopy are required")
+    def test_ath_debug_symbol_survives_openwrt_strip_kmod_localization(self):
+        """A packaged ATH_DEBUG ath11k.ko has `t __ath11k_dbg` after strip-kmod.sh."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "dbg.c").write_text(
+                "int __this_module;\n"
+                "void __ath11k_dbg(void *ab, unsigned int mask, const char *fmt) {}\n")
+            (d / "nodbg.c").write_text(
+                "int __this_module;\nvoid ath11k_other(void) {}\n")
+            (d / "ref.c").write_text(
+                "int __this_module;\nextern void __ath11k_dbg(void);\n"
+                "void caller(void) { __ath11k_dbg(); }\n")
+            for name in ("dbg", "nodbg", "ref"):
+                subprocess.run(["cc", "-c", "-O0", "-o", str(d / f"{name}.o"), str(d / f"{name}.c")],
+                               check=True, capture_output=True)
+                # Same objcopy arguments scripts/strip-kmod.sh uses without KEEP_SYMBOLS.
+                subprocess.run(["objcopy", "-x", "-G", "__this_module", "--strip-unneeded",
+                                str(d / f"{name}.o"), str(d / f"{name}.stripped.o")],
+                               check=True, capture_output=True)
+            unstripped = (d / "dbg.o").read_bytes()
+            stripped = (d / "dbg.stripped.o").read_bytes()
+            # Build-dir module: global definition passes either way.
+            self.assertTrue(checker.elf_has_defined_symbol(unstripped, "__ath11k_dbg"))
+            # Staged/packaged module: localized; only the gate's explicit mode accepts it.
+            self.assertFalse(checker.elf_has_defined_symbol(stripped, "__ath11k_dbg"))
+            self.assertTrue(checker.elf_has_defined_symbol(stripped, "__ath11k_dbg",
+                                                           allow_local_function=True))
+            # Negative controls: absent symbol, and an undefined reference, never pass.
+            for name in ("nodbg.stripped.o", "ref.o", "ref.stripped.o"):
+                with self.subTest(name=name):
+                    self.assertFalse(checker.elf_has_defined_symbol(
+                        (d / name).read_bytes(), "__ath11k_dbg", allow_local_function=True))
 
     def test_wifi_default_allows_explicit_safe_zero_setter(self):
         with tempfile.TemporaryDirectory() as td:

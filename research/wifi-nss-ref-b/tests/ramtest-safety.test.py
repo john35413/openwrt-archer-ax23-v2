@@ -120,7 +120,8 @@ def rootfs(base, **broken):
             if not (broken.get("nolink") and chip == "QCN6122"):
                 (d / f"{f}.mbn").symlink_to(f"./{f}.mdt")
     shutil.copy(NODBG_KO if broken.get("nodebug") else DBG_KO, mods / "ath11k.ko")
-    if broken.get("nodebug") and checker.elf_has_defined_symbol((mods / "ath11k.ko").read_bytes(), "__ath11k_dbg"):
+    if broken.get("nodebug") and checker.elf_has_defined_symbol((mods / "ath11k.ko").read_bytes(), "__ath11k_dbg",
+                                                                      allow_local_function=True):
         raise AssertionError("non-debug fixture unexpectedly contains the defined ATH_DEBUG symbol")
     (mods / "ath11k_ahb.ko").write_bytes(b"mock module")
     ax23 = AX23_DEFAULTS.read_text()

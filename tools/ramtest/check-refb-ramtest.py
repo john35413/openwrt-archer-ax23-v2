@@ -54,8 +54,17 @@ def check(ok, msg):
         FAIL.append(msg)
 
 
-def elf_has_defined_symbol(blob, wanted):
-    """Check ELF symbol tables without depending on host binutils/pyelftools."""
+def elf_has_defined_symbol(blob, wanted, allow_local_function=False):
+    """Check ELF symbol tables without depending on host binutils/pyelftools.
+
+    By default only GLOBAL/WEAK definitions count. With allow_local_function, a
+    defined LOCAL STT_FUNC symbol also counts: OpenWrt's scripts/strip-kmod.sh
+    (`objcopy -x -G __this_module --strip-unneeded`, used unless
+    CONFIG_KERNEL_PROFILING sets KEEP_SYMBOLS) localizes every global except
+    __this_module in packaged/staged modules, so an ATH_DEBUG ath11k.ko in
+    root-<target> carries `t __ath11k_dbg`, while the non-debug build has no
+    such symbol at all. The export itself survives via __ksymtab relocations.
+    """
     if len(blob) < 64 or blob[:4] != b"\x7fELF":
         return False
     elf_class, encoding = blob[4], blob[5]
@@ -96,7 +105,10 @@ def elf_has_defined_symbol(blob, wanted):
                     name_off, info, shndx = symbol[0], symbol[1], symbol[3]
                 else:
                     name_off, info, shndx = symbol[0], symbol[4], symbol[5]
-                if not name_off or shndx == 0 or info >> 4 not in (1, 2):
+                bind, sym_type = info >> 4, info & 0xF
+                if not name_off or shndx == 0:
+                    continue
+                if bind not in (1, 2) and not (allow_local_function and bind == 0 and sym_type == 2):
                     continue
                 if name_off >= len(strings):
                     continue
@@ -373,8 +385,9 @@ def part_c(root):
                     f"{' (target present)' if good else ''}")
     kos = list(root.glob("lib/modules/*/ath11k.ko"))
     data = kos[0].read_bytes() if len(kos) == 1 else b""
-    check(len(kos) == 1 and elf_has_defined_symbol(data, ATH_DEBUG_SYMBOL),
-          f"C. ath11k.ko is the ATH_DEBUG build (defined {ATH_DEBUG_SYMBOL} ELF symbol; modules found {len(kos)})")
+    check(len(kos) == 1 and elf_has_defined_symbol(data, ATH_DEBUG_SYMBOL, allow_local_function=True),
+          f"C. ath11k.ko is the ATH_DEBUG build (defined {ATH_DEBUG_SYMBOL} function, global or "
+          f"strip-kmod-localized; modules found {len(kos)})")
     check(*wifi_offload_default(root))
     fwc = root / "etc" / "config" / "firewall"
     flow = fwc.is_file() and re.search(r"option\s+flow_offloading(_hw)?\s+'?1'?", fwc.read_text())
