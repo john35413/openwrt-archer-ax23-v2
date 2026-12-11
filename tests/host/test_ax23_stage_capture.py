@@ -53,7 +53,8 @@ class StageCaptureTests(unittest.TestCase):
             (part / "flags").write_text("0x0\n")
             (part / "name").write_text(f"{name}\n")
             (self.root / f"sys/class/mtd/mtd{index}ro").mkdir()  # read-only char node, no attributes
-        (self.root / "proc/sys/dev/nss/n2hcfg/extra_pbuf_core0").write_text("18432\n")
+        # before ath11k, qca-nss-pbuf has not applied the Wi-Fi pbuf extension
+        (self.root / "proc/sys/dev/nss/n2hcfg/extra_pbuf_core0").write_text("0\n")
         self.write_uci()
         self.write_nft("")
         self.write_nss(NSS_ACTIVE)
@@ -349,6 +350,21 @@ class StageCaptureTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("DIRECT M1: MemAvailable=70000 kB", r.stdout)
 
+    def test_D_rejects_applied_wifi_pbuf_extension(self):
+        self.write_uci(manual="0")
+        (self.root / "proc/sys/dev/nss/n2hcfg/extra_pbuf_core0").write_text("800000\n")
+        r = self.run_stage("D")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("DIRECT M1:", r.stdout)
+        self.assertIn("Wi-Fi pbuf extension is applied", r.stdout)
+
+    def test_D_withholds_M1_when_pbuf_state_is_unreadable(self):
+        self.write_uci(manual="0")
+        (self.root / "proc/sys/dev/nss/n2hcfg/extra_pbuf_core0").unlink()
+        r = self.run_stage("D")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("DIRECT M1:", r.stdout)
+
     def test_D_rejects_loaded_ath11k_as_M1(self):
         self.write_uci(manual="0")
         (self.root / "proc/modules").write_text("ath11k 123 0 - Live 0\n")
@@ -372,11 +388,25 @@ class StageCaptureTests(unittest.TestCase):
     def test_E_F_require_core_then_verified_parameters_before_AHB(self):
         (self.root / "proc/modules").write_text("ath11k 123 0 - Live 0\n")
         self.assertEqual(self.run_stage("E", extra=self.m1_env()).returncode, 0)
-        (self.root / "sys/module/ath11k/parameters/debug_mask").write_text("97\n")
+        (self.root / "sys/module/ath11k/parameters/debug_mask").write_text("96\n")
         (self.root / "sys/module/ath11k/parameters/nss_offload").write_text("0\n")
         r = self.run_stage("F", extra=self.m1_env())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("before AHB probe", r.stdout)
+        self.assertIn("debug_mask is 0x60 (readback 96) before AHB probe", r.stdout)
+
+    def test_F_rejects_ahb_debug_bit_that_oopses_ramtest2(self):
+        (self.root / "proc/modules").write_text("ath11k 123 0 - Live 0\n")
+        (self.root / "sys/module/ath11k/parameters/nss_offload").write_text("0\n")
+        for mask in ("97", "1", "4294967295"):
+            (self.root / "sys/module/ath11k/parameters/debug_mask").write_text(mask + "\n")
+            r = self.run_stage("F", extra=self.m1_env())
+            self.assertEqual(r.returncode, 1, mask)
+            self.assertIn("sets 0x01 (ATH11K_DBG_AHB)", r.stdout)
+        for mask in ("0x60", "0x61", "64"):
+            (self.root / "sys/module/ath11k/parameters/debug_mask").write_text(mask + "\n")
+            r = self.run_stage("F", extra=self.m1_env())
+            self.assertEqual(r.returncode, 1, mask)
+            self.assertIn("must read back", r.stdout)
 
     def test_F_rejects_wrong_debug_mask(self):
         (self.root / "proc/modules").write_text("ath11k 123 0 - Live 0\n")

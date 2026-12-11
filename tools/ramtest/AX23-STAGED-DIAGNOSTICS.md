@@ -43,11 +43,11 @@ later gate. The evidence files remain on the PC.
 | Stage | What the capture verifies | Separate operator action, if any |
 | --- | --- | --- |
 | A | RAM root, the RAM-test DT marker, the exact 16 AX23 v2 MTD names with the Linux `MTD_WRITEABLE` flag clear, no `ubi.mtd=`/`ubi.block=` on the command line, only the expected read-only UBI attachments (`data`, `tp_data`), no writable UBI-backed mount or `ubiblock`, no ath11k module loaded, and manual NSS/Wi-Fi-offload defaults | Initial observation only. Do not continue if a partition is writable, or if any UBI evidence is unexpected, missing or malformed. Linux MTD flags do not establish stock bootloader TFTP, RAM execution, bootcount, or environment-write behavior. |
-| B | Live NSS 12.2 identity, advancing heartbeat, started firmware ports, VLAN/DSA NSS nodes, ECM loaded, active datapath verdict, nonzero extra pbuf configuration, and `manual_activation=0` for this boot | With UART/recovery console attached, explicitly clear only the volatile flag, start NSS, then restart networking. Never run `uci commit`. These commands can disrupt Ethernet; the tool only prints them. |
+| B | Live NSS 12.2 identity, advancing heartbeat, started firmware ports, VLAN/DSA NSS nodes, ECM loaded, active datapath verdict, Wi-Fi pbuf extension not yet applied (`extra_pbuf_core0=0`; qca-nss-pbuf sets it only after ath11k loads with `nss_offload=1`), and `manual_activation=0` for this boot | With UART/recovery console attached, explicitly clear only the volatile flag, start NSS, then restart networking. Never run `uci commit`. These commands can disrupt Ethernet; the tool only prints them. |
 | C | Software and hardware software-flow-offload UCI settings explicitly zero, and no current nft flowtable | Keep firewall/flowtable configuration fixed. Direct administrative nft changes can add a table after this snapshot; that unsupported operation remains outside this protection model. |
 | D | Rechecks B/C, verifies no ath11k/ath11k_ahb/ath11k_pci module is loaded, requires Wi-Fi NSS disabled, then directly reads pre-ath11k `MemAvailable` | This is M1. Proceed only at or above **37 MiB (37,888 kB)**. The tool withholds M1 if the wired plane or any prerequisite is incomplete. |
 | E | ath11k core loaded while `ath11k_ahb` has not probed; checks the recorded M1 is from this image and hardware | After D passes, operator runs `modprobe ath11k`. Tool does not load it. |
-| F | Reads back `debug_mask=0x61` (97) and `nss_offload=0` while AHB is still absent | If needed, operator runs `echo 0x61 > /sys/module/ath11k/parameters/debug_mask`, reads the value back (97 or `0x61`) and checks `nss_offload` reads 0. Stop on mismatch. Do not probe AHB before this stage passes. |
+| F | Reads back `debug_mask=0x60` (96) and `nss_offload=0` while AHB is still absent; names bit 0x01 explicitly if it is set | Operator runs `echo 0x60 > /sys/module/ath11k/parameters/debug_mask`, reads the value back (96) and checks `nss_offload` reads 0. Stop on mismatch. Never set 0x01 (`ATH11K_DBG_AHB`) on `ramtest-2`: the root PD notifier passes NULL to `ath11k_dbg()` and the kernel oopses during AHB probe. Do not probe AHB before this stage passes. |
 | G | ath11k AHB loaded, two PHYs registered, and selected QSEE/Q6/QMI/ath11k error logs | Operator runs `modprobe ath11k_ahb` only after F passes. Two PHYs and clean selected logs are not proof of recovery or long-term stability. |
 | H | Two PHYs remain, runtime/configured Wi-Fi offload is zero, and directly reads post-radio `MemAvailable` | This is M2. Proceed only at or above **16 MiB (16,384 kB)**. This diagnostic floor is not a production Wi-Fi NSS memory guarantee. |
 | I | Checks the operator-recorded M1/M2 values match this image and hardware | Reports NOT APPLICABLE for activation. Wi-Fi NSS activation is a separate reviewed next-boot experiment; this tool will never arm it. |
@@ -61,9 +61,11 @@ Keep those hardware results separate.
 
 M1 is valid only after the wired NSS plane is fully initialized, including
 network restart and live DSA/VLAN nodes, ECM, advancing NSS heartbeat and
-pbuf setup. Stage B checks those current-state signatures. If any are absent,
+the Wi-Fi pbuf extension still unapplied. Stage B checks those current-state signatures. If any are absent,
 the result is not M1. M1 must be captured before `ath11k` loads. The prior
 84.7 MiB estimate is a projection and must never be entered as a measured M1.
+The first direct full-plane M1, 87,036 kB, was taken on AX21 v5 with
+`ramtest-2` by manual commands rather than Stage D; it is an AX21 result only.
 
 For Stage B, the printed operator sequence is `uci -q set
 nss.general.manual_activation='0'`, `/etc/init.d/nss start`, then

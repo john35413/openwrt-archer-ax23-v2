@@ -116,11 +116,14 @@ full_wired_gate() {
 	printf '%s\n' "$out" | grep -Eq '^  ECM: +loaded=1,' || fail "ECM is not loaded"
 	printf '%s\n' "$out" | grep -Eq '^  verdict: +OFFLOAD ACTIVE$' || fail "nss-status does not report OFFLOAD ACTIVE"
 	printf '%s\n' "$out" | grep -q '^  DSA nodes:' || fail "VLAN/DSA NSS nodes are not visible; verify NSS start followed by network restart"
+	# qca-nss-pbuf writes extra_pbuf_core0 only after ath11k has loaded with
+	# nss_offload=1. Before ath11k (wifi_offload=0) the Wi-Fi pbuf extension
+	# is expected to be 0; a nonzero value means Wi-Fi NSS state was applied.
 	pbuf=$(readval /proc/sys/dev/nss/n2hcfg/extra_pbuf_core0)
 	case "$pbuf" in
-		''|*[!0-9]*) unknown "extra_pbuf_core0 unavailable; pbuf initialization is not proven" ;;
-		0) fail "extra_pbuf_core0 is zero; pbuf pool initialization is incomplete" ;;
-		*) pass "extra_pbuf_core0=$pbuf" ;;
+		''|*[!0-9]*) unknown "extra_pbuf_core0 unavailable; Wi-Fi pbuf extension state is unknown" ;;
+		0) pass "extra_pbuf_core0=0: Wi-Fi pbuf extension not applied, as expected before ath11k with wifi_offload=0" ;;
+		*) fail "extra_pbuf_core0=$pbuf: the Wi-Fi pbuf extension is applied, which qca-nss-pbuf does only for ath11k nss_offload=1" ;;
 	esac
 }
 flow_ownership_gate() {
@@ -364,7 +367,18 @@ F)
 	module_loaded ath11k && pass "ath11k core module loaded" || fail "ath11k core not loaded"
 	module_loaded ath11k_ahb && fail "ath11k_ahb already loaded; debug_mask ordering cannot be verified" || pass "ath11k_ahb has not probed"
 	mask=$(ath11k_param debug_mask); offload=$(ath11k_param nss_offload)
-	case "$mask" in 97|0x61|0X61) pass "debug_mask is 0x61 (readback $mask) before AHB probe";; *) fail "debug_mask must read back 0x61/97 before AHB probe (got ${mask:-unavailable})";; esac
+	# 0x60 = QMI|BOOT. Bit 0x01 (AHB) must stay clear on ramtest-2: its
+	# ath11k_ahb root PD notifier calls ath11k_dbg(NULL, ATH11K_DBG_AHB, ...),
+	# which oopses in __ath11k_dbg() during ath11k_ahb probe (AX21 v5, 0x61).
+	case "$mask" in
+		96) pass "debug_mask is 0x60 (readback 96) before AHB probe" ;;
+		''|*[!0-9]*) fail "debug_mask must read back decimal 96 (0x60) before AHB probe (got ${mask:-unavailable})" ;;
+		*) if [ $((mask & 1)) -ne 0 ]; then
+			fail "debug_mask $mask sets 0x01 (ATH11K_DBG_AHB): ramtest-2 dereferences NULL in the ath11k_ahb root PD notifier; set 0x60 (readback 96)"
+		   else
+			fail "debug_mask must read back 96 (0x60) before AHB probe (got $mask)"
+		   fi ;;
+	esac
 	[ "$offload" = 0 ] && pass "nss_offload=0 before AHB probe" || fail "nss_offload must read 0 before AHB probe (got ${offload:-unavailable})"
 	echo "No sysfs or module parameter was changed by this tool."
 	;;
