@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Host tests for tools/validation (ax23-validate.sh, ax23_report.py, ax23-bench.py).
+
+Shell under test: AX23_VALIDATE_SHELLS (space separated, default "sh"; use
+"dash busybox-ash" for portability runs). Fixtures are synthetic sysfs/procfs
+trees plus the Run #3 ath11k dmesg excerpt.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+V = REPO / "tools/validation"
+VALIDATE = V / "ax23-validate.sh"
+REPORT = V / "ax23_report.py"
+BENCH = V / "ax23-bench.py"
+RUN3 = REPO / "research/wifi-nss-ref-b/tests/fixtures/ramboot-logcheck/pass-run3-ax21v5-dmesg.txt"
+DTS = REPO / "tests/host/fixtures/validation/candidate-a-reserved.dts"
+sys.path.insert(0, str(V))
+import ax23_report as R  # noqa: E402
+
+MTD = ["0:SBL1", "0:MIBIB", "0:BOOTCONFIG", "0:BOOTCONFIG1", "0:QSEE", "0:DEVCFG", "0:CDT", "0:APPSBLENV",
+       "0:APPSBL", "0:ART", "0:TRAINING", "rootfs", "rootfs_1", "tp_data", "radio", "data"]
+
+
+def shells():
+    out = []
+    for s in os.environ.get("AX23_VALIDATE_SHELLS", "sh").split():
+        if s == "busybox-ash" and shutil.which("busybox"):
+            out.append(["busybox", "ash"])
+        elif shutil.which(s):
+            out.append([s])
+    return out or [["sh"]]
+
+
+def tree(root, *, rootfs="tmpfs", phys=2, nss=0, mask=96, wifi_offload=0, writable=None, aps=False,
+         dmesg=None, avail=56084, extra=0, thermal=True):
+    w = lambda rel, txt: (root / rel).parent.mkdir(parents=True, exist_ok=True) or (root / rel).write_text(txt)
+    w("proc/mounts", f"none / {rootfs} rw 0 0\n")
+    w("proc/meminfo", f"MemTotal: 182176 kB\nMemFree: 65700 kB\nMemAvailable: {avail} kB\nShmem: 27776 kB\n"
+      "Slab: 22628 kB\nSReclaimable: 5336 kB\nSUnreclaim: 17292 kB\nVmallocUsed: 10604 kB\n")
+    w("proc/modules", "ath11k_ahb 1 0 - Live\nath11k 1 1 ath11k_ahb, Live\nqca_nss_drv 1 3 - Live\necm 1 0 - Live\n")
+    w("proc/buddyinfo", "Node 0, zone      DMA    213     40     11      6      2      1      0      1      0      1     15\n")
+    w("proc/uptime", "500.00 900.00\n")
+    w("proc/stat", "cpu  1 2 3 4\ncpu0 1 1 1 1\ncpu1 1 1 1 1\n")
+    w("proc/sys/dev/nss/n2hcfg/extra_pbuf_core0", f"{extra}\n")
+    w("tmp/sysinfo/board_name", "tplink,archer-ax23-v2\n")
+    w("etc/openwrt_release", "DISTRIB_REVISION='r0+37094-98b1185d03'\n")
+    for i, n in enumerate(MTD):
+        w(f"sys/class/mtd/mtd{i}/name", n + "\n")
+        w(f"sys/class/mtd/mtd{i}/flags", ("0xc00" if writable == n else "0x0") + "\n")
+    for i in range(phys):
+        (root / f"sys/class/ieee80211/phy{i}").mkdir(parents=True, exist_ok=True)
+    w("sys/module/ath11k/parameters/nss_offload", f"{nss}\n")
+    w("sys/module/ath11k/parameters/debug_mask", f"{mask}\n")
+    if aps:
+        (root / "sys/class/net/phy0-ap0/phy80211").mkdir(parents=True, exist_ok=True)
+    if thermal:
+        w("sys/class/thermal/thermal_zone0/temp", "52000\n")
+        w("sys/class/thermal/thermal_zone0/type", "cpu-thermal\n")
+    w("uci.txt", f"nss.general.wifi_offload={wifi_offload}\nnss.general.enabled=1\n")
+    w("dmesg.txt", RUN3.read_text() if dmesg is None else dmesg)
+    return root
+
+
+def run(sh, root, *args):
+    env = dict(os.environ, AX23_STAGE_ROOT=str(root), AX23_TOOLS=str(REPO / "tools/ramtest"), TMPDIR=str(root))
+    return subprocess.run(sh + [str(VALIDATE), *args], capture_output=True, text=True, env=env, timeout=60)
+
+
+class ValidateShell(unittest.TestCase):
+    def case(self, expect_rc, *args, contains=(), **kw):
+        for sh in shells():
+            with tempfile.TemporaryDirectory() as td:
+                r = run(sh, tree(Path(td), **kw), *args)
+                msg = f"{sh} {args} {kw}\n{r.stdout[-3000:]}{r.stderr}"
+                self.assertEqual(r.returncode, expect_rc, msg)
+                for c in contains:
+                    self.assertIn(c, r.stdout, msg)
+
+    def test_profile_b_run3_state_passes(self):
+        self.case(0, "B", "run3", contains=("PASS: per-radio ath11k load verdict", "PROFILE RESULT: PASS", "MemAvailable"))
+
+    def test_missing_interfaces_reported_not_fabricated(self):
+        self.case(0, "B", contains=("UNAVAILABLE: thermal zones", "UNAVAILABLE: nss-status", "fit_sha256=OPERATOR-SUPPLIED-MISSING"), thermal=False)
+
+    def test_neg_debug_mask_bit0(self):
+        self.case(1, "B", contains=("bit 0x01",), mask=97)
+
+    def test_neg_wifi_nss_on_in_b(self):
+        self.case(1, "B", nss=1)
+
+    def test_neg_one_radio(self):
+        self.case(1, "B", phys=1)
+
+    def test_neg_unexpected_third_phy(self):
+        self.case(1, "B", phys=3)
+
+    def test_neg_writable_mtd(self):
+        self.case(1, "B", contains=("0:ART is writable",), writable="0:ART")
+
+    def test_neg_not_ram_root(self):
+        self.case(1, "B", rootfs="ubifs")
+
+    def test_neg_genuine_radio_failure(self):
+        self.case(1, "B", dmesg=RUN3.read_text() + "[  500.0] ath11k c000000.wifi: qmi failed to load caldata\n")
+
+    def test_unknown_without_debug_lines(self):
+        self.case(2, "B", dmesg="[ 1.0] nothing here\n")
+
+    def test_neg_ap_present_in_b(self):
+        self.case(1, "B", aps=True)
+
+    def test_c_requires_ap(self):
+        self.case(1, "C")
+        self.case(0, "C", aps=True)
+
+    def test_neg_low_memory(self):
+        self.case(1, "B", avail=12000)
+
+    def test_d_requires_activation_evidence(self):
+        self.case(1, "D", nss=1, extra=800000)
+
+    def test_g_refuses_ram_boot(self):
+        self.case(1, "G", contains=("installed image",))
+
+    def test_usage_errors(self):
+        for sh in shells():
+            with tempfile.TemporaryDirectory() as td:
+                t = tree(Path(td))
+                self.assertEqual(run(sh, t, "Z").returncode, 64)
+                self.assertEqual(run(sh, t, "B", "bad label;rm").returncode, 64)
+                self.assertEqual(run(sh, t).returncode, 64)
+                self.assertEqual(run(sh, t, "soak", "x", "3").returncode, 64)
+
+    def test_steps_only_print(self):
+        for sh in shells():
+            with tempfile.TemporaryDirectory() as td:
+                r = run(sh, tree(Path(td)), "steps", "B")
+                self.assertEqual(r.returncode, 0)
+                self.assertIn("echo 0x60", r.stdout)
+
+    def test_soak_stop_conditions(self):
+        for sh in shells():
+            with tempfile.TemporaryDirectory() as td:
+                r = run(sh, tree(Path(td), avail=9000), "soak", "0", "5")
+                self.assertIn("STOP: MemAvailable below", r.stdout)
+                self.assertEqual(r.returncode, 1)
+                r = run(sh, tree(Path(td) / "b", dmesg="[1.0] kworker: page allocation failure: order:10\n"), "soak", "0", "3")
+                self.assertIn("STOP: OOM", r.stdout)
+                r = run(sh, tree(Path(td) / "c"), "soak", "0", "3")
+                self.assertIn("SOAK: 3 samples completed", r.stdout)
+                self.assertEqual(r.returncode, 0)
+
+    def test_static_read_only(self):
+        src = VALIDATE.read_text()
+        body = re.sub(r"\nsteps\(\) \{.*?\n\}\n", "\n", src, flags=re.S)  # printed operator text only
+        body = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
+        forbidden = r"\b(modprobe|rmmod|insmod|ubiattach|ubidetach|ubiformat|flash_erase|nandwrite|mtd (write|erase)|" \
+                    r"uci (-q )?(set|commit|delete|add)|wifi (up|down|reload)|sysctl -w|/etc/init\.d/|simulate_fw_crash|" \
+                    r"iperf3|kill |fw_setenv)|(^|;|&&)\s*reboot\b"
+        self.assertIsNone(re.search(forbidden, body, re.M), re.search(forbidden, body, re.M))
+        self.assertNotRegex(body, r">\s*\"?\$\(p /(sys|proc)")
+
+
+class Report(unittest.TestCase):
+    def test_redact(self):
+        t = "mac 00:11:22:33:44:55 ip 192.168.1.10 v6 2001:db8:1:2::5\nwireless.default_radio0.key=secret\nwireless.x.ssid=Home\n"
+        r = R.redact(t)
+        for s in ("00:11:22", "192.168.1.10", "2001:db8", "secret", "Home"):
+            self.assertNotIn(s, r)
+
+    def test_qmi_run3_pass(self):
+        rows, fails = R.qmi_check(RUN3, DTS)
+        self.assertEqual(fails, 0, rows)
+        self.assertTrue(any("type 10 size 8192: intentionally ignored" in r for r in rows))
+        self.assertTrue(any("c000000.wifi: type 3" in r and "no 'm3-dump'" in r for r in rows))
+        self.assertTrue(any("48 MiB, contiguous" in r for r in rows))
+
+    def mutated(self, old, new, log=False):
+        td = Path(tempfile.mkdtemp())
+        src = RUN3 if log else DTS
+        f = td / src.name
+        txt = src.read_text()
+        self.assertIn(old, txt)
+        f.write_text(txt.replace(old, new))
+        return (f, DTS) if log else (RUN3, f)
+
+    def test_neg_segment_outside_region(self):
+        self.assertGreater(R.qmi_check(*self.mutated("0x000000004d100000 262144 2", "0x000000004d0ff000 262144 2", log=True))[1], 0)
+
+    def test_neg_unaligned_segment(self):
+        self.assertGreater(R.qmi_check(*self.mutated("0x000000004c400000 262144 2", "0x000000004c400800 262144 2", log=True))[1], 0)
+
+    def test_neg_overlapping_regions(self):
+        self.assertGreater(R.qmi_check(*self.mutated("reg = <0x00 0x4d100000 0x00 0xe00000>", "reg = <0x00 0x4d100000 0x00 0xf00000>"))[1], 0)
+
+    def test_neg_type3_requested_not_allocated_with_region(self):
+        log = RUN3.read_text().replace("[  391.255613] ath11k b00a040.wifi: qmi req mem_seg[1] 0x000000004df00000 1048576 3\n", "")
+        f = Path(tempfile.mkdtemp()) / "x.log"
+        f.write_text(log)
+        rows, fails = R.qmi_check(f, DTS)
+        self.assertGreater(fails, 0, rows)
+
+    def test_neg_radio_disabled_in_dts(self):
+        self.assertGreater(R.qmi_check(*self.mutated('compatible = "qcom,qcn6122-wifi";\n\t\t\tstatus = "okay"',
+                                                      'compatible = "qcom,qcn6122-wifi";\n\t\t\tstatus = "disabled"'))[1], 0)
+
+    def test_uart_memory_from_real_log_shape(self):
+        log = ("root@OpenWrt:~# cat /proc/meminfo\nMemTotal:         182176 kB\nMemFree:           95628 kB\n"
+               "MemAvailable:      85952 kB\nroot@OpenWrt:~# modprobe ath11k\nroot@OpenWrt:~# cat /proc/meminfo\n"
+               "MemTotal:         182176 kB\nMemFree:           65700 kB\nMemAvailable:      56084 kB\n")
+        f = Path(tempfile.mkdtemp()) / "u.log"
+        f.write_text(log)
+        b = R.memory_stages(R.uart(f))
+        self.assertEqual([x["values"]["MemAvailable"] for x in b], [85952, 56084])
+        self.assertEqual(b[1]["values"]["MemAvailable"] - b[0]["values"]["MemAvailable"], -29868)
+
+    def soak(self, rows):
+        f = Path(tempfile.mkdtemp()) / "s.csv"
+        hdr = "utc,uptime_s,MemAvailable,MemFree,Shmem,Slab,SReclaimable,SUnreclaim,VmallocUsed,order10_free,temp_max_mC"
+        f.write_text(hdr + "\n" + "\n".join(rows) + "\n")
+        return subprocess.run([sys.executable, str(REPORT), "memory", str(f)], capture_output=True, text=True)
+
+    def test_memory_leak_vs_cache(self):
+        leak = [f"00:00:00,{h*3600},{60000-h*2000},1,27776,22628,5336,{17292+h*1000},10604,15,50000" for h in range(5)]
+        self.assertIn("SUSPECT-LEAK", self.soak(leak).stdout)
+        cache = [f"00:00:00,{h*3600},{60000-h*500},1,27776,22628,{5336+h*500},17292,10604,15,50000" for h in range(5)]
+        out = self.soak(cache).stdout
+        self.assertIn("CACHE", out)
+        self.assertNotIn("SUSPECT-LEAK", out)
+        self.assertEqual(self.soak(leak[:2]).returncode, 2)
+        self.assertIn("SHORT", self.soak([f"0,{m*60},1,1,1,1,1,1,1,1,1" for m in range(5)]).stdout)
+
+    def bench_dir(self, vals, path="5g-to-wan"):
+        td = Path(tempfile.mkdtemp())
+        for i, v in enumerate(vals):
+            (td / f"x-{i}-summary.json").write_text(json.dumps({
+                "iperf_exit": 0, "iperf_error": None, "receiver_goodput_mbps": v,
+                "loaded_latency": {"p50_ms": 3.0, "loss_percent": 0.0},
+                "parameters": {"variant": "off", "path": path, "streams": 4, "reverse": False, "udp_bps": None}}))
+        return subprocess.run([sys.executable, str(REPORT), "bench", str(td)], capture_output=True, text=True)
+
+    def test_bench_stats(self):
+        r = self.bench_dir([400, 410, 405, 150])
+        self.assertIn("| 4 | 402.5 | 150.0-410.0 | 150.0 |", r.stdout)
+        r = self.bench_dir([400, 410])
+        self.assertIn("INSUFFICIENT", r.stdout)
+        self.assertEqual(r.returncode, 2)
+
+    SNAP = ("### NSS / ECM\n[/sys/kernel/debug/ecm/ecm_nss_ipv4/accelerated_count]\n{ecm}\n"
+            "[/sys/kernel/debug/qca-nss-drv/stats/wifili]\nrx_pkts = {w}\ntx_pkts = {w}\n"
+            "### x\nphy1-ap0 linux_tx_packets={h} linux_rx_packets={h}\n")
+
+    def verdict(self, b, a):
+        return R.offload_verdict(self.SNAP.format(**b), self.SNAP.format(**a))[0]
+
+    def test_offload_verdicts(self):
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=9, w=900000, h=50)), "ACCELERATED")
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=1, w=10, h=900000)), "HOST-PATH")
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=1, w=5000, h=50)), "HOST-PATH")
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=3, w=500, h=900000)), "MIXED")
+        self.assertEqual(self.verdict(dict(ecm=1, w=900, h=5), dict(ecm=3, w=10, h=50)), "UNKNOWN")
+        self.assertEqual(R.offload_verdict("nss-status: OFFLOAD ACTIVE\n", "nss-status: OFFLOAD ACTIVE\n")[0], "UNKNOWN")
+
+    def test_report_redacts(self):
+        td = Path(tempfile.mkdtemp())
+        (td / "b.txt").write_text("PROFILE RESULT: FAIL\nFAIL: client 00:11:22:33:44:55 at 192.168.1.2\nMemAvailable: 1 kB\n")
+        out = subprocess.run([sys.executable, str(REPORT), "report", str(td)], capture_output=True, text=True).stdout
+        self.assertIn("**FAIL**", out)
+        self.assertNotIn("00:11:22", out)
+        self.assertNotIn("192.168.1.2", out)
+
+    def test_bench_requires_confirmation_and_reps(self):
+        r = subprocess.run([sys.executable, str(BENCH), "run", "--variant", "v", "--server", "198.51.100.1",
+                            "--output", tempfile.mkdtemp()], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("NOT STARTED", r.stdout)
+        r = subprocess.run([sys.executable, str(BENCH), "plan", "--reps", "2"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        r = subprocess.run([sys.executable, str(BENCH), "plan", "--variant", "v", "--conditions", "5g-wan-up,2g-wan-up"],
+                           capture_output=True, text=True)
+        self.assertIn("runs=6", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

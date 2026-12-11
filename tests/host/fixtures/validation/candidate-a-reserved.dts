@@ -1,0 +1,73 @@
+/dts-v1/;
+/ {
+	reserved-memory {
+		#address-cells = <0x02>;
+		#size-cells = <0x02>;
+		ranges;
+
+		memory@40000000 {
+			reg = <0x00 0x40000000 0x00 0x800000>;
+			no-map;
+			phandle = <0x37>;
+		};
+
+		smem@4ab00000 {
+			compatible = "qcom,smem";
+			reg = <0x00 0x4ab00000 0x00 0x100000>;
+			no-map;
+		};
+
+		tz@4ac00000 {
+			reg = <0x00 0x4ac00000 0x00 0x200000>;
+			no-map;
+		};
+
+		wcss@4b000000 {
+			reg = <0x00 0x4b000000 0x00 0x1400000>;
+			no-map;
+			phandle = <0x34>;
+		};
+
+		q6-region-ipq5018@4c400000 {
+			reg = <0x00 0x4c400000 0x00 0xd00000>;
+			no-map;
+			phandle = <0x32>;
+		};
+
+		q6-region-qcn6122-1@4d100000 {
+			reg = <0x00 0x4d100000 0x00 0xe00000>;
+			no-map;
+			phandle = <0x38>;
+		};
+
+		m3-dump-qcn6122-1@4df00000 {
+			reg = <0x00 0x4df00000 0x00 0x100000>;
+			no-map;
+			phandle = <0x39>;
+		};
+	};
+
+	soc@0 {
+
+		wifi@c000000 {
+			compatible = "qcom,ipq5018-wifi";
+			status = "okay";
+			memory-region = <0x32 0x32>;
+			memory-region-names = "q6-region", "m3-region";
+			qcom,ath11k-fw-memory-mode = <0x02>;
+		};
+
+		wifi@b00a040 {
+			compatible = "qcom,qcn6122-wifi";
+			status = "okay";
+			qcom,ath11k-fw-memory-mode = <0x02>;
+			memory-region = <0x38 0x32 0x39>;
+			memory-region-names = "q6-region", "m3-region", "m3-dump";
+		};
+
+		wifi@b00b040 {
+			compatible = "qcom,qcn6122-wifi";
+			status = "disabled";
+		};
+	};
+};
