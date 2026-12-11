@@ -14,7 +14,7 @@ compared against it.
 
 The firmware load spans below are the ELF program-header spans of
 WLAN.HK.2.7.0.1-01744 (the image both trees ship), measured with
-outputs/dec06-unified-review/scripts/q6_elf.sh. Addresses only; no firmware
+a local ELF program-header script (not published). Addresses only; no firmware
 content is used here.
 """
 import re

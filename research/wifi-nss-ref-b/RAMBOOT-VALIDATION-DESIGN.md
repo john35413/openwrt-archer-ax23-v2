@@ -8,11 +8,11 @@
 | gate | state 2026-12-06 | evidence |
 |---|---|---|
 | ath11k/cfg80211/mac80211/qca-nss-drv, ref kernel patches | TARGET COMPILED, 0 unresolved | `VERIFY-REFB-e4380d3.log` |
-| qca-nss-ecm + nf-conntrack-netlink + nss-tools-dwmac on the same tree | TARGET COMPILED, 0 unresolved | `outputs/dec08-sply/VERIFY-ECM.log` |
+| qca-nss-ecm + nf-conntrack-netlink + nss-tools-dwmac on the same tree | TARGET COMPILED, 0 unresolved | local build log (not published) |
 | one ECM owner (nss-dwmac-up); pbuf init defers | HOST TESTED + packaged file checked | `tests/pbuf-ecm-owner.test.py`, VERIFY-ECM.log |
 | DTS candidate A compiles, gates and negative controls | HOST TESTED | `dts-candidate/`, `DTS-CANDIDATE-CHECK.log` |
 | SMP2P, spawn/stop/shutdown bits, reset GPIO, boot-args entry vs stock DTB | SOURCE REVIEWED against Sply's stock DTB | README §5 |
-| `.mbn` firmware links in the AX23 firmware package | TARGET COMPILED: three relative links in the built package (stage step 5, `files-patches/0002`) | `tests/fw-mbn-links.test.py` 8/8; `outputs/dec08-sply/VERIFY-DBG.log` |
+| `.mbn` firmware links in the AX23 firmware package | TARGET COMPILED: three relative links in the built package (stage step 5, `files-patches/0002`) | `tests/fw-mbn-links.test.py` 8/8; local build log (not published) |
 | debug build for QMI memory requests (`CONFIG_PACKAGE_ATH_DEBUG=y`) | TARGET COMPILED: `CPTCFG_ATH11K_DEBUG=y`; `mem seg type %d size %d` and `req mem_seg[...]` present in ath11k.ko (absent before); stack still 0 unresolved | `VERIFY-DBG.log`, `VERIFY-ECM-DBG.log` |
 | SMEM 507 per-user-PD table | SOURCE REVIEWED: no source change justified; hardware discriminator defined | `SMEM507-ANALYSIS.md` |
 | build procedure and its safety gate | HOST TESTED with synthetic FITs (dummy payload): 1 positive path, 13 negative controls, approval guard, on-device read-only check | `tools/ramtest/build-refb-ramtest.sh`, `check-refb-ramtest.py`, `tests/ramtest-safety.test.py` |

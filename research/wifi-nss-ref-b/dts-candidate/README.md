@@ -63,7 +63,7 @@ The same firmware therefore runs with the QCN6122 BDF at 0x4d100000 (AX23 mpd) o
   - per radio: the rproc phandle, no stale `bdf-addr`/`m3-dump-addr`/`userpd-subsys-name`, BDF = region start equal to the proven address, BDF+256K clear of the M3 images, `m3-region` containing the right M3 image, `m3-dump`, spawn bit → UPD, interrupt names
   - the `nss0` Wi-Fi offload properties
 
-## 4. Results (2026-12-06, research merge `2a7247a`, outputs/dec07-q6/)
+## 4. Results (2026-12-06, research merge `2a7247a`; raw outputs kept locally)
 
 - **Baseline:** the AX23 DTB compiles (27878 B, 7 dtc warnings).
 - **Candidate:** compiles (28344 B, 6 dtc warnings, none new). `check-candidate.py` gives **PASS**.

@@ -56,7 +56,7 @@ Until those captures exist, the only defensible conclusion is that active Wi-Fi 
 
 The NSS pbuf init script can suppress sysctl write errors and return success when its profile is off or missing. The explicit AX23 experiment now checks that configuration is `auto` or 256 MiB, then verifies the active pool sysctls before ath11k AHB probes. If values differ or are unreadable, it refuses the NSS radio probe. This does not resize anything and preserves the existing low-memory profile.
 
-The pinned cached target build compiled the kernel, backports ath11k NSS modules and the updated `nss-tools-dwmac` package. A scratch DTB was compiled with the target kernel DTC and pinned OpenWrt base includes; its SHA-256 is recorded in `outputs/dec10-wifi-nss-activation/BUILD-MANIFEST.md`. This is target compilation evidence, not an installed image, memory measurement or hardware safety result.
+The pinned cached target build compiled the kernel, backports ath11k NSS modules and the updated `nss-tools-dwmac` package. A scratch DTB was compiled with the target kernel DTC and pinned OpenWrt base includes; its SHA-256 is recorded in a local build manifest (not published; available on request). This is target compilation evidence, not an installed image, memory measurement or hardware safety result.
 
 ## Final scratch-DTB and package verification — 2026-12-10
 

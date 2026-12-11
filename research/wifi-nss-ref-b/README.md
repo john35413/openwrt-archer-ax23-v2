@@ -183,7 +183,7 @@ The stage script also copies the reference `package/kernel/mac80211/files/`. The
 - **Config:** `CPTCFG_ATH11K_NSS_SUPPORT`, `CPTCFG_ATH11K_NSS_MEM_PROFILE_256M`, `CPTCFG_MAC80211_NSS_SUPPORT`; qca-nss-drv `-DNSS_MEM_PROFILE_LOW`, 12.2.
 - **Present in compiled sources:** the 5 ports (vdev_free static, `bank_free(ab, desc_bank)`, the exact ring size, 6 `tx_ids_used` references, the `host_tx=` debugfs line); `host_tx_allocated`; `ATH11K_NSS_256M_TX_DESC_LIMIT 4096`; the runtime `mem_profile` table; `qcom,smp2p-feature-ssr-ack` in ipq5018.dtsi.
 - **That historical build used the earlier unchanged AX23 DTS.** The current research source has since added capability properties and mode-2 settings, but they have not been independently compiled or boot-tested as of this historical result. No image was built and nothing was run in that compile.
-- **Evidence:** `outputs/dec06-unified-review/VERIFY-REFB.log` in the workspace; the build log is `/home/ax23build/dec06-wifinss/refb-build.log`.
+- **Evidence:** local verification and build logs (not published; available on request).
 Build as a non-root user, with git `safe.directory` covering the tree and `feeds/*`. If the staging_dir was copied from another tree, relocate it first (see CONTINUATION.md, "host-tool contamination").
 
 ## 8. Licensing and exclusions
