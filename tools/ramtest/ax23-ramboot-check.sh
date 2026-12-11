@@ -99,7 +99,7 @@ sec "UBI / flash kernel messages"
 dmesg | grep -iE 'ubi|mtd|nand|spinand|EROFS|read-only' | mask | tail -30
 
 sec "switch family (identifies your hardware batch)"
-dmesg | grep -iE 'rtl8365mb|RTL8367|realtek' | mask | head -10
+dmesg | grep -iE 'rtl8365mb|RTL8367|realtek' | head -10 | mask
 
 sec "UBI attachment (RAM test: only read-only data/tp_data; authoritative gate is ax23-stage-capture.sh A)"
 # data = kernel auto-attach (no ubi.mtd=), tp_data = preinit factory-MAC mount.

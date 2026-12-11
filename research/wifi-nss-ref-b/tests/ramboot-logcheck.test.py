@@ -176,6 +176,7 @@ def main():
     # static guard: the old over-broad grep must be gone, safety gates untouched
     src = CHECK.read_text()
     ok("-12$' && fail" not in src, "old over-broad '-12$' grep removed")
+    ok("| mask | head" not in src, "no early-closing head after the sed mask (Run #3 'sed: write error')")
     for gate in ("must be read-only in the RAM-test image", "ro_mode is", "root is not RAM",
                  "writable UBI-backed mount", "board-data-missing marker present", "crash/oops lines in dmesg"):
         ok(gate in src, f"safety gate kept: {gate}")
