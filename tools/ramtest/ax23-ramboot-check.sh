@@ -5,6 +5,68 @@
 #   ssh root@192.168.1.1 'sh -s' early < ax23-ramboot-check.sh   # pre-/init flash checks only
 # MAC addresses are masked in the output. Keep the output private anyway.
 MODE=${1:-full}
+
+# Per-radio ath11k load verdict (reads a kernel log on stdin, prints PASS/NOTE/FAIL
+# lines, exits with the FAIL count). Two pinned fallbacks are accepted ONLY with
+# later evidence on the same device (backports-7.2 fw.c / qmi.c):
+#  - "failed to load firmware-2.bin: -12|-2": the user-helper fallback aborts for
+#    an absent file (fallback.c returns -ENOMEM); needs "using fw api 1".
+#  - "failed to load calibration data from nvmem-cell: N, try file next": needs
+#    "firmware request .../cal-<bus>-<dev>.bin size >0" and "caldata type: N".
+# Either fallback also needs "qmi firmware init done" for that device later.
+# "BDF download sequence completed" is printed on failure too: never evidence.
+ath11k_load_verdict() {
+	awk '
+	function dev(  m) { if (match($0, /ath11k [^ ]+: /)) { m = substr($0, RSTART + 7, RLENGTH - 9); return m } return "" }
+	function bad(d, why) { print "FAIL: ath11k " d ": " why; nf++ }
+	function msg(d,  i) { i = index(line, d ": "); return i ? substr(line, i + length(d) + 2) : substr(line, index(line, "]") + 2) }
+	{
+		sub(/\r$/, ""); d = dev(); line = $0
+		fw2 = (d != "" && line ~ /failed to load firmware-2\.bin: -(12|2)$/)
+		if (!fw2 && (line ~ /[:=(, ]-12([^0-9]|$)/ || line ~ /ENOMEM|Out of memory|page allocation failure|oom-kill/)) {
+			bad(d == "" ? "kernel" : d, "memory allocation failure: " msg(d)); next
+		}
+		if (d == "") next
+		seen[d] = 1
+		if (line ~ /FW memory mode:/ && done[d]) {
+			# a new initialisation attempt begins for this device
+			if (pfw[d] || pcal[d]) bad(d, "fallback not completed before re-initialisation")
+			done[d] = 0; pfw[d] = 0; pcal[d] = 0; calfile[d] = 0
+		}
+		if (fw2) { pfw[d] = 1; print "NOTE: ath11k " d ": firmware-2.bin absent, fw API 1 fallback pending"; next }
+		if (line ~ /using fw api 1$/) { if (pfw[d]) { pfw[d] = 0; api1[d] = 1 } next }
+		if (line ~ /failed to load calibration data from nvmem-cell: -[0-9]+, try file next/) { pcal[d] = 1; print "NOTE: ath11k " d ": no nvmem calibration cell, file fallback pending"; next }
+		if (pcal[d] && index(line, "firmware request ") && index(line, "/cal-") && line ~ /\/cal-[a-z]+-[^ ]+\.bin size [1-9][0-9]*$/) { calfile[d] = 1; next }
+		if (line ~ /caldata type: [0-9]+$/) { if (pcal[d] && calfile[d]) { pcal[d] = 0; calok[d] = 1 } next }
+		if (line ~ /failed to fetch board|qmi failed to fetch board file|qmi failed to load bdf file|failed to load board data file|qmi failed to download BDF|failed to load CAL|qmi failed to load caldata|invalid calibration data length|Booting without cal data|qmi mem size is low|qmi failed to respond fw mem req|failed to get reserved memory region for q6-region|firmware image too small|failed to load firmware-2\.bin|failed to load m3 firmware|Failed to get m3 memory resource|Failed to load MDT segments|Invalid firmware size|Failed to request firmware|qmi ioremap error|failed to fetch board-2|board data not found|failed to boot|failed to power up|failed to start firmware|fail to assign memory|qmi failed to (send|wait)|firmware crashed|crash dump|failed to load %s/) {
+			bad(d, msg(d)); next
+		}
+		if (line ~ /failed to get reserved memory region for m3-dump/) { print "NOTE: ath11k " d ": no m3-dump reservation; type-3 segment omitted (optional M3 crash dump)"; next }
+		if (line ~ /qmi ignore invalid mem req type/) { print "NOTE: ath11k " d ": " substr(line, index(line, "qmi ignore")); next }
+		if (line ~ /qmi firmware init done$/) {
+			if (pfw[d]) bad(d, "firmware init done but the fw API 1 fallback was never confirmed")
+			if (pcal[d]) bad(d, "firmware init done without file calibration evidence after the nvmem fallback")
+			done[d] = 1; everdone[d] = 1; next
+		}
+	}
+	END {
+		for (d in seen) {
+			if (pfw[d]) bad(d, "fw API fallback without later success (log incomplete or load failed)")
+			if (pcal[d]) bad(d, "calibration fallback without a loaded cal file (log incomplete or load failed)")
+			if ((api1[d] || calok[d]) && !done[d]) bad(d, "fallback taken but no later qmi firmware init done (log incomplete or load failed)")
+			if (done[d] && !pfw[d] && !pcal[d]) print "PASS: ath11k " d ": firmware init done" (api1[d] ? ", fw API 1 fallback confirmed" : "") (calok[d] ? ", file calibration loaded" : "")
+		}
+		exit nf
+	}'
+}
+
+if [ "$MODE" = logcheck ]; then
+	# Replay a saved UART/dmesg log: sh ax23-ramboot-check.sh logcheck FILE
+	[ -r "${2:-}" ] || { echo "usage: $0 logcheck FILE" >&2; exit 64; }
+	v=$(ath11k_load_verdict < "$2"); n=$?; [ -n "$v" ] && echo "$v"
+	case "$v" in *"ath11k "*) ;; *) echo "UNKNOWN: no ath11k device lines in $2 (debug_mask 0x60 not set, or log incomplete)"; echo "SUMMARY: failures=$n unknown=1"; exit 2;; esac
+	echo "SUMMARY: failures=$n"; [ "$n" -eq 0 ] && exit 0; exit 1
+fi
 mask() { sed -E 's/([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}/xx:xx:xx:xx:xx:xx/g'; }
 sec() { echo; echo "=== $*"; }
 FAIL=0; fail() { echo "FAIL: $*"; FAIL=$((FAIL+1)); }
@@ -87,7 +149,8 @@ done
 
 sec "ath11k / remoteproc kernel log"
 dmesg | grep -iE 'ath11k|q6v5|remoteproc|wcss|qmi|bdf|board|caldata|cal data|regd|firmware' | mask | tail -80
-dmesg | grep -qE 'failed to fetch board|qmi failed to load|failed to load CAL|-12$' && fail "board/cal load error in dmesg"
+v=$(dmesg | ath11k_load_verdict); n=$?; [ -n "$v" ] && echo "$v"
+FAIL=$((FAIL+n))
 dmesg | grep -qiE 'crash|fatal|Oops|BUG:' && fail "crash/oops lines in dmesg (see above)"
 
 sec "radios"

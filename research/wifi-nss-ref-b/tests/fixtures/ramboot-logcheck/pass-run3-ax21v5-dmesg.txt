@@ -1,0 +1,106 @@
+[  390.868094] ath11k c000000.wifi: memory profile 256M (from the RAM size, 177 MB), rx descriptor without the rx header TLV
+[  390.868162] ath11k c000000.wifi: ipq5018 hw1.0
+[  390.878594] ath11k c000000.wifi: FW memory mode: 2
+[  390.947042] ath11k c000000.wifi: boot failed to load firmware-2.bin: -12
+[  390.947090] ath11k c000000.wifi: boot using fw api 1
+[  390.948925] remoteproc remoteproc0: powering up q6wcss
+[  390.949102] remoteproc remoteproc0: Booting fw image ath11k/IPQ5018/hw1.0/q6_fw.mbn, size 1820
+[  391.061936] remoteproc remoteproc0: remote processor q6wcss is now up
+[  391.063125] ath11k c000000.wifi: boot pm policy 0
+[  391.081199] ath11k b00a040.wifi: memory profile 256M (from the RAM size, 177 MB), rx descriptor without the rx header TLV
+[  391.081281] ath11k b00a040.wifi: qcn6122 hw1.0
+[  391.091459] ath11k b00a040.wifi: FW memory mode: 2
+[  391.113683] ath11k c000000.wifi: qmi wifi fw qmi service connected
+[  391.113786] ath11k c000000.wifi: qmi indication register request
+[  391.116183] ath11k c000000.wifi: qmi host cap request
+[  391.118673] ath11k c000000.wifi: qmi firmware request memory request
+[  391.118721] ath11k c000000.wifi: qmi mem seg type 2 size 262144
+[  391.118747] ath11k c000000.wifi: qmi mem seg type 3 size 1048576
+[  391.118785] ath11k c000000.wifi: qmi failed to get reserved memory region for m3-dump
+[  391.118856] ath11k c000000.wifi: qmi req mem_seg[0] 0x000000004c400000 262144 2
+[  391.118900] ath11k c000000.wifi: qmi respond memory request delayed 0
+[  391.122010] ath11k c000000.wifi: qmi firmware memory ready indication
+[  391.122119] ath11k c000000.wifi: qmi target cap request
+[  391.126247] ath11k c000000.wifi: chip_id 0x0 chip_family 0x4 board_id 0xff soc_id 0xffffffff
+[  391.126326] ath11k c000000.wifi: fw_version 0x270206d0 fw_build_timestamp 2022-08-04 13:28 fw_build_id WLAN.HK.2.7.0.1-01744-QCAHKSWPL_SILICONZ-1
+[  391.133872] ath11k c000000.wifi: qmi SMBIOS bdf variant name not set.
+[  391.133909] ath11k c000000.wifi: boot using board name 'bus=ahb,qmi-chip-id=0,qmi-board-id=255,variant=TP-Link-Archer-AX23-v2'
+[  391.136417] ath11k c000000.wifi: boot firmware request ath11k/IPQ5018/hw1.0/board-2.bin size 262352
+[  391.136483] ath11k c000000.wifi: boot board name
+[  391.136505] ath11k c000000.wifi: 00000000: 62 75 73 3d 61 68 62 2c 71 6d 69 2d 63 68 69 70  bus=ahb,qmi-chip
+[  391.136520] ath11k c000000.wifi: 00000010: 2d 69 64 3d 30 2c 71 6d 69 2d 62 6f 61 72 64 2d  -id=0,qmi-board-
+[  391.136534] ath11k c000000.wifi: 00000020: 69 64 3d 32 35 35 2c 76 61 72 69 61 6e 74 3d 54  id=255,variant=T
+[  391.136549] ath11k c000000.wifi: 00000030: 50 2d 4c 69 6e 6b 2d 41 72 63 68 65 72 2d 41 58  P-Link-Archer-AX
+[  391.136561] ath11k c000000.wifi: 00000040: 32 33 2d 76 32                                   23-v2
+[  391.136572] ath11k c000000.wifi: boot found match board data for name 'bus=ahb,qmi-chip-id=0,qmi-board-id=255,variant=TP-Link-Archer-AX23-v2'
+[  391.136584] ath11k c000000.wifi: boot found board data for 'bus=ahb,qmi-chip-id=0,qmi-board-id=255,variant=TP-Link-Archer-AX23-v2'
+[  391.136598] ath11k c000000.wifi: boot using board api 2
+[  391.136612] ath11k c000000.wifi: qmi bdf_type 0
+[  391.137045] ath11k c000000.wifi: qmi bdf download req fixed addr type 0
+[  391.139487] ath11k c000000.wifi: qmi failed to load calibration data from nvmem-cell: -2, try file next
+[  391.167290] ath11k b00a040.wifi: boot failed to load firmware-2.bin: -12
+[  391.167344] ath11k b00a040.wifi: boot using fw api 1
+[  391.170025] ath11k b00a040.wifi: boot pm policy 0
+[  391.250115] ath11k b00a040.wifi: qmi wifi fw qmi service connected
+[  391.250183] ath11k b00a040.wifi: qmi indication register request
+[  391.252704] ath11k b00a040.wifi: qmi host cap request
+[  391.255180] ath11k b00a040.wifi: qmi firmware request memory request
+[  391.255221] ath11k b00a040.wifi: qmi mem seg type 2 size 262144
+[  391.255239] ath11k b00a040.wifi: qmi mem seg type 3 size 1048576
+[  391.255251] ath11k b00a040.wifi: qmi mem seg type 10 size 8192
+[  391.255439] ath11k b00a040.wifi: qmi ignore invalid mem req type 10
+[  391.255560] ath11k b00a040.wifi: qmi req mem_seg[0] 0x000000004d100000 262144 2
+[  391.255613] ath11k b00a040.wifi: qmi req mem_seg[1] 0x000000004df00000 1048576 3
+[  391.255640] ath11k b00a040.wifi: qmi respond memory request delayed 0
+[  391.258403] ath11k b00a040.wifi: qmi firmware memory ready indication
+[  391.258523] ath11k b00a040.wifi: qmi target cap request
+[  391.262415] ath11k b00a040.wifi: chip_id 0x0 chip_family 0x4 board_id 0xff soc_id 0xffffffff
+[  391.262474] ath11k b00a040.wifi: fw_version 0x270206d0 fw_build_timestamp 2022-08-04 13:28 fw_build_id WLAN.HK.2.7.0.1-01744-QCAHKSWPL_SILICONZ-1
+[  391.270088] ath11k b00a040.wifi: qmi SMBIOS bdf variant name not set.
+[  391.272469] ath11k b00a040.wifi: hybrid bus BAR 0x81e00000 size 0x200000
+[  391.283041] ath11k b00a040.wifi: boot using board name 'bus=ahb,qmi-chip-id=0,qmi-board-id=255,variant=TP-Link-Archer-AX23-v2'
+[  391.283800] ath11k b00a040.wifi: boot firmware request ath11k/QCN6122/hw1.0/board-2.bin size 262352
+[  391.283862] ath11k b00a040.wifi: boot board name
+[  391.283883] ath11k b00a040.wifi: 00000000: 62 75 73 3d 61 68 62 2c 71 6d 69 2d 63 68 69 70  bus=ahb,qmi-chip
+[  391.283899] ath11k b00a040.wifi: 00000010: 2d 69 64 3d 30 2c 71 6d 69 2d 62 6f 61 72 64 2d  -id=0,qmi-board-
+[  391.283912] ath11k b00a040.wifi: 00000020: 69 64 3d 32 35 35 2c 76 61 72 69 61 6e 74 3d 54  id=255,variant=T
+[  391.283925] ath11k b00a040.wifi: 00000030: 50 2d 4c 69 6e 6b 2d 41 72 63 68 65 72 2d 41 58  P-Link-Archer-AX
+[  391.283936] ath11k b00a040.wifi: 00000040: 32 33 2d 76 32                                   23-v2
+[  391.283946] ath11k b00a040.wifi: boot found match board data for name 'bus=ahb,qmi-chip-id=0,qmi-board-id=255,variant=TP-Link-Archer-AX23-v2'
+[  391.283957] ath11k b00a040.wifi: boot found board data for 'bus=ahb,qmi-chip-id=0,qmi-board-id=255,variant=TP-Link-Archer-AX23-v2'
+[  391.283972] ath11k b00a040.wifi: boot using board api 2
+[  391.283982] ath11k b00a040.wifi: qmi bdf_type 0
+[  391.284294] ath11k b00a040.wifi: qmi bdf download req fixed addr type 0
+[  391.286667] ath11k b00a040.wifi: qmi failed to load calibration data from nvmem-cell: -2, try file next
+[  391.390843] ath11k c000000.wifi: boot firmware request ath11k/IPQ5018/hw1.0/cal-ahb-c000000.wifi.bin size 131072
+[  391.391309] ath11k c000000.wifi: qmi bdf download req fixed addr type 2
+[  391.395471] ath11k c000000.wifi: qmi caldata type: 2
+[  391.405042] ath11k c000000.wifi: qmi BDF download sequence completed
+[  391.405106] ath11k c000000.wifi: qmi m3 info req
+[  391.407602] ath11k c000000.wifi: qmi firmware init done
+[  391.407696] ath11k c000000.wifi: qmi firmware start
+[  391.407744] ath11k c000000.wifi: qmi wlan cfg req
+[  391.411655] ath11k c000000.wifi: qmi wlan mode req mode 0
+[  391.422891] ath11k c000000.wifi: boot htc service 'Control' ul pipe 0 dl pipe 1 eid 0 ready
+[  391.422944] ath11k c000000.wifi: boot htc service 'Control' eid 0 tx flow control disabled
+[  391.426043] ath11k c000000.wifi: boot htc service HTT Data does not allocate target credits
+[  391.426988] ath11k c000000.wifi: boot htc service 'HTT Data' ul pipe 4 dl pipe 1 eid 1 ready
+[  391.427034] ath11k c000000.wifi: boot htc service 'HTT Data' eid 1 tx flow control disabled
+[  391.427194] ath11k c000000.wifi: boot htc service 'WMI' ul pipe 3 dl pipe 2 eid 2 ready
+[  391.427223] ath11k c000000.wifi: boot htc service 'WMI' eid 2 tx flow control disabled
+[  391.651389] ath11k b00a040.wifi: boot firmware request ath11k/QCN6122/hw1.0/cal-ahb-b00a040.wifi.bin size 131072
+[  391.652230] ath11k b00a040.wifi: qmi bdf download req fixed addr type 2
+[  391.656400] ath11k b00a040.wifi: qmi caldata type: 2
+[  391.656541] ath11k b00a040.wifi: qmi BDF download sequence completed
+[  391.656583] ath11k b00a040.wifi: qmi m3 info req
+[  391.659198] ath11k b00a040.wifi: qmi firmware init done
+[  391.659284] ath11k b00a040.wifi: qmi firmware start
+[  391.659324] ath11k b00a040.wifi: qmi wlan cfg req
+[  391.663535] ath11k b00a040.wifi: qmi wlan mode req mode 0
+[  391.686069] ath11k b00a040.wifi: boot htc service 'Control' ul pipe 0 dl pipe 1 eid 0 ready
+[  391.686107] ath11k b00a040.wifi: boot htc service 'Control' eid 0 tx flow control disabled
+[  391.688851] ath11k b00a040.wifi: boot htc service HTT Data does not allocate target credits
+[  391.692198] ath11k b00a040.wifi: boot htc service 'HTT Data' ul pipe 4 dl pipe 1 eid 1 ready
+[  391.692241] ath11k b00a040.wifi: boot htc service 'HTT Data' eid 1 tx flow control disabled
+[  391.692449] ath11k b00a040.wifi: boot htc service 'WMI' ul pipe 3 dl pipe 2 eid 2 ready
+[  391.692485] ath11k b00a040.wifi: boot htc service 'WMI' eid 2 tx flow control disabled
