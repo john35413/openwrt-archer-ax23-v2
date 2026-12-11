@@ -82,7 +82,17 @@ The image is built for `tplink,archer-ax23-v2`. Veraxis's unit is an **Archer AX
 - Bringing up APs (step 3) is optional. It is the maintainer's and the tester's call.
 
 ## 5. Procedure and gates (UART capture of everything, from U-Boot onward)
-For a valid M1, do not sample immediately after loading the NSS firmware. Start NSS, then restart networking so the switch/GMAC takeover completes; wait for and capture the full wired plane, including the NSS firmware `started` state, `eth0` ownership/link, pbuf initialization, VLAN/DSA NSS modules and ECM registration/counters. If `eth0` remains overridden or the firmware link is down, the wired plane is incomplete and M1 is not valid. Record the measured `/proc/meminfo` only after these checks and before loading ath11k. The previously quoted 84.7 MiB is a projection, not a measured M1.
+For a valid M1, do not sample immediately after loading the NSS firmware. **Only in the verified RAM-only diagnostic environment** (after Stage A passes, with a UART/recovery console attached), clear the manual-start gate in the volatile UCI delta only, then start NSS and restart networking. This is the same sequence `tools/ramtest/ax23-stage-capture.sh B` prints:
+
+```sh
+uci -q set nss.general.manual_activation='0'   # do not commit
+/etc/init.d/nss start                          # NSS DSA takeover may interrupt Ethernet
+/etc/init.d/network restart                    # rebuild VLAN/DSA interfaces after takeover
+```
+
+Do **not** run `uci commit`. `nss.init` and `nss-dwmac.init` read the gate with `uci -q get`, which already returns the uncommitted delta, so committing is unnecessary and would only widen the change. If `/etc/uci-defaults/zz-stage4a-manual` is still present (the Stage 4a defaults script failed), both services stay fail-closed regardless of this setting; stop and investigate rather than forcing startup.
+
+Then wait for and capture the full wired plane, including the NSS firmware `started` state, `eth0` ownership/link, pbuf initialization, VLAN/DSA NSS modules and ECM registration/counters. If `eth0` remains overridden or the firmware link is down, the wired plane is incomplete and M1 is not valid. Record the measured `/proc/meminfo` only after these checks and before loading ath11k. The previously quoted 84.7 MiB is a projection, not a measured M1. Never clear this gate in an installed or normal-boot image; this sequence is for the verified RAM-only environment only. On failure after takeover, do not detach NSS live; return to the bootloader and restart the disposable RAM test.
 
 Avoid `kmodloader` for the one-off parameter setup: its module-directory argument needs a trailing slash (for example `/tmp/ath11k-opts/`). Use the explicit sequence below instead. Load `ath11k` core only, set `debug_mask`, read it back and require decimal `97` (`0x61`) before loading `ath11k_ahb`; then capture QMI segment output. `iw phy` count and calibration-file checks are meaningful only after the relevant ath11k/AHB probe stage. A zero PHY count or absent calibration files before AHB is expected and is not a failure.
 
