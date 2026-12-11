@@ -59,7 +59,7 @@ For M1, fully initialize wired NSS first: `/etc/init.d/nss start`, then `/etc/in
 
 | step | action | pass | stop / capture on failure |
 |---|---|---|---|
-| 0 | Interrupt U-Boot, `tftpboot` the RAM FIT, `bootm`. Nothing is written. | kernel boots; `ax23-ramboot-check.sh` finds the marker and fails on any writable MTD partition; if it reports a UBI attach, stop `ubihealthd` first | power off: the unit reboots its NAND firmware |
+| 0 | Interrupt U-Boot, `tftpboot` the RAM FIT, `bootm`. Nothing is written. | kernel boots; `ax23-ramboot-check.sh` finds the marker and fails on any writable MTD partition; only the read-only `data` (kernel auto-attach) and `tp_data` (preinit) UBI attachments are accepted, each with `ro_mode`=1; anything else fails (correction 2026-12-11: stopping `ubihealthd` is unnecessary because ro_mode blocks its scrub writes) | power off: the unit reboots its NAND firmware |
 | 1 | Start NSS, restart networking, and wait with Wi-Fi unloaded for the complete wired plane (firmware started, GMAC/eth0 usable, pbuf, VLAN/DSA NSS modules, ECM registered); then record M1 | directly measured MemAvailable ≥37 MiB before ath11k; capture `/proc/meminfo`, slabinfo, buddyinfo and NSS/ECM counters; `wifi_offload=0` | incomplete wired initialization or M1 below 37 MiB: stop before ath11k; do not use the 84.7 MiB projection |
 | 2 | `modprobe ath11k`; set/read back `debug_mask=0x61` (expect 97 decimal), verify `nss_offload=0`, then `modprobe ath11k_ahb` | root PD via wcss-sec; both user PDs spawn; both radios register | record the QSEE result (`-95` or not), every QMI mem seg type/size, `failed to assign qmi target memory`, `-110`, board-file errors; check PHY count and calibration only after AHB probe |
 | 3 | Bring up the radios with offload off; one client per band | association and traffic; type-10 warning unchanged; no new warnings | record dmesg and the `ath11k` debugfs |
@@ -71,7 +71,7 @@ For M1, fully initialize wired NSS first: `/etc/init.d/nss start`, then `/etc/in
 Every step ends with a power cycle back to NAND, unless the tester chooses to continue.
 
 ## 5. Recovery and risk
-- **Persistent state:** none. The partitions are read-only in the DT, so the kernel refuses every write or erase with `-EROFS`, and UBI attaches only read-only. A power cycle returns to the unchanged NAND firmware.
+- **Persistent state:** none. The partitions are read-only in the DT, so the kernel refuses every write or erase with `-EROFS`, and UBI attaches only read-only (`ro_mode`, verified per device at Stage A). A power cycle returns to the unchanged NAND firmware.
 - **Hangs and crashes:** a hang, Q6 crash or watchdog reset has the same outcome as a power cycle.
 - **What the image cannot cover:** it does not protect against U-Boot environment edits typed by hand. The tester must not run `saveenv`, `nand`, `sf` or any `mtd` write command.
 - **No live QSEE or SCM experiments:** the test only observes the pre-check result.

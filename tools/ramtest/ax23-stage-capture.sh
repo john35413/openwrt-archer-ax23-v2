@@ -163,24 +163,162 @@ phy_count() {
 	echo "$n"
 }
 
+# --- Stage A flash/UBI evidence -------------------------------------------
+# Value written by tools/ramtest/make_ramtest_fit.sh into the RAM-test DT root.
+AX23_RAMTEST_MARKER='all flash partitions read-only (RAM test image, not for installation)'
+# The 16 fixed partitions of ipq5018-archer-ax23-v2.dts, each expected once.
+AX23_MTD_EXPECTED='0:SBL1 0:MIBIB 0:BOOTCONFIG 0:BOOTCONFIG1 0:QSEE 0:DEVCFG 0:CDT 0:APPSBLENV 0:APPSBL 0:ART 0:TRAINING rootfs rootfs_1 tp_data radio data'
+# The only UBI attachments this RAM-only image makes by itself (pinned 6.18.55):
+#   data    - kernel ubi_auto_attach() (OpenWrt patch 490), only when the
+#             command line carries no ubi.mtd=; seen as ubi0/mtd15 in the
+#             AX21 v5 RAM-test UART log.
+#   tp_data - /lib/preinit/09_mount_tp_data (factory MAC), ubiattach + ubifs -o ro
+#             at /tmp/tp_data; seen as ubi1/mtd13.
+# Each is accepted only with ro_mode=1 on a verified read-only MTD. io_init()
+# forces ro_mode when the MTD lacks MTD_WRITEABLE; ubi_io_write/sync_erase/
+# mark_bad then return -EROFS, ubi_thread idles, autoresize is skipped and
+# fastmap is not built (CONFIG_MTD_UBI_FASTMAP unset). The MTD layer refuses
+# erase/write/markbad independently. A read-only mount alone proves nothing.
+AX23_UBI_EXPECTED='data tp_data'
+MTD_MAP=''
+MTD_RW=''
+UBI_MAP=''
+
+is_dec() { case "$1" in ''|*[!0-9]*) return 1;; esac; return 0; }
+is_mtd_flags() {
+	# Kernel format is exactly 0x%lx; anything else is malformed evidence.
+	case "$1" in 0x|0x*[!0-9a-fA-F]*) return 1;; 0x*) [ "${#1}" -le 10 ];; *) return 1;; esac
+}
+in_words() { local w; for w in $2; do [ "$w" = "$1" ] && return 0; done; return 1; }
+mtd_name_of() { local w; for w in $MTD_MAP; do [ "${w%%=*}" = "$1" ] && { echo "${w#*=}"; return 0; }; done; return 1; }
+mtd_name_count() { local w n=0; for w in $MTD_MAP; do [ "${w#*=}" = "$1" ] && n=$((n + 1)); done; echo "$n"; }
+ubi_name_of() { local w; for w in $UBI_MAP; do [ "${w%%=*}" = "$1" ] && { echo "${w#*=}"; return 0; }; done; return 1; }
+sys_entry() { [ -e "$1" ] || [ -L "$1" ]; }
+
+marker_gate() {
+	local f v
+	f=$(p /proc/device-tree/ax23,ram-test-read-only)
+	if ! [ -r "$f" ]; then fail "RAM-test read-only DT marker missing"; return 1; fi
+	v=$(tr -d '\000' < "$f" 2>/dev/null)
+	[ "$v" = "$AX23_RAMTEST_MARKER" ] || { fail "RAM-test DT marker has an unexpected value"; return 1; }
+	pass "RAM-test DT marker present with the make_ramtest_fit.sh value"
+}
+
+root_gate() {
+	local t
+	[ -r "$(p /proc/mounts)" ] || { fail "/proc/mounts unreadable; RAM root not established"; return 1; }
+	t=$(awk '$2=="/" {t=$3} END {print t}' "$(p /proc/mounts)" 2>/dev/null)
+	case "$t" in rootfs|tmpfs|ramfs) pass "root filesystem is RAM ($t)";; *) fail "root filesystem is not a recognized RAM root (${t:-none})"; return 1;; esac
+}
+
+mtd_gate() {
+	local d b n name flags count=0 writable=0 bad=0 want k missing='' extra='' w
+	MTD_MAP=''; MTD_RW=''
+	[ -d "$(p /sys/class/mtd)" ] || { fail "MTD sysfs class missing; flash protection not established"; return 1; }
+	for d in "$(p /sys/class/mtd)"/*; do
+		sys_entry "$d" || continue
+		b=${d##*/}; n=${b#mtd}
+		case "$b" in mtd*ro) is_dec "${n%ro}" && continue;; esac
+		case "$b" in mtd*) is_dec "$n" || { fail "unexpected MTD sysfs entry $b"; bad=1; continue; };; *) fail "unexpected MTD sysfs entry $b"; bad=1; continue;; esac
+		name=$(cat "$d/name" 2>/dev/null); flags=$(cat "$d/flags" 2>/dev/null)
+		case "$name" in ''|*[!A-Za-z0-9:_.-]*) fail "MTD name missing or malformed for $b"; bad=1; continue;; esac
+		is_mtd_flags "$flags" || { fail "MTD flags missing or malformed for $b ($name): '${flags}'"; bad=1; continue; }
+		count=$((count + 1))
+		MTD_MAP="$MTD_MAP $n=$name"
+		if [ $((flags & 0x400)) -ne 0 ]; then writable=$((writable + 1)); MTD_RW="$MTD_RW $n"; echo "  writable: $b $name flags=$flags"; fi
+	done
+	[ "$count" -eq 16 ] && pass "exactly 16 MTD partitions enumerated" || { fail "expected 16 MTD partitions, found $count"; bad=1; }
+	[ "$writable" -eq 0 ] && pass "all enumerated MTD partitions are kernel-marked read-only" || { fail "$writable MTD partitions remain kernel-marked writable"; bad=1; }
+	for want in $AX23_MTD_EXPECTED; do k=$(mtd_name_count "$want"); [ "$k" -eq 1 ] || missing="$missing $want(x$k)"; done
+	for w in $MTD_MAP; do in_words "${w#*=}" "$AX23_MTD_EXPECTED" || extra="$extra ${w#*=}"; done
+	if [ -z "$missing$extra" ]; then pass "MTD names are exactly the 16 AX23 v2 partitions, once each"
+	else fail "MTD partition set mismatch (missing/duplicated:${missing:- none}; unexpected:${extra:- none})"; bad=1; fi
+	[ "$bad" -eq 0 ]
+}
+
+cmdline_gate() {
+	local c
+	[ -r "$(p /proc/cmdline)" ] || { fail "/proc/cmdline unreadable; UBI attach path not established"; return 1; }
+	c=$(cat "$(p /proc/cmdline)" 2>/dev/null)
+	case " $c " in
+		*" ubi.mtd="*|*" ubi.block="*) fail "kernel command line requests ubi.mtd=/ubi.block=; that is not the audited auto-attach path"; return 1;;
+	esac
+	pass "kernel command line has no ubi.mtd=/ubi.block= (only the audited data auto-attach can occur)"
+}
+
+# $1 = 1 when marker, RAM root, MTD set and command line were all verified.
+ubi_gate() {
+	local pre=$1 d b dev vol m ro name devs='' vols='' used='' cnt=0 v bad=0
+	UBI_MAP=''
+	[ -d "$(p /sys/class/ubi)" ] || { fail "UBI sysfs class missing (CONFIG_MTD_UBI=y); attachment state not established"; return 1; }
+	for d in "$(p /sys/class/ubi)"/*; do
+		sys_entry "$d" || continue
+		b=${d##*/}
+		case "$b" in
+			version) continue;;
+			ubi*_*) dev=${b#ubi}; vol=${dev#*_}; dev=${dev%%_*}
+				if is_dec "$dev" && is_dec "$vol"; then vols="$vols $dev"; else fail "unexpected UBI sysfs entry $b"; bad=1; fi
+				continue;;
+			ubi*) dev=${b#ubi}; is_dec "$dev" || { fail "unexpected UBI sysfs entry $b"; bad=1; continue; };;
+			*) fail "unexpected UBI sysfs entry $b"; bad=1; continue;;
+		esac
+		cnt=$((cnt + 1)); devs="$devs $dev"
+		m=$(cat "$d/mtd_num" 2>/dev/null); ro=$(cat "$d/ro_mode" 2>/dev/null)
+		is_dec "$m" || { fail "ubi$dev: mtd_num missing or malformed ('$m'); UBI-to-MTD mapping not established"; bad=1; continue; }
+		name=$(mtd_name_of "$m") || { fail "ubi$dev: mtd_num=$m is not a verified MTD partition"; bad=1; continue; }
+		in_words "$name" "$AX23_UBI_EXPECTED" || { fail "ubi$dev is attached to unexpected MTD $m ($name); only data (kernel auto-attach) and tp_data (preinit) may be attached"; bad=1; continue; }
+		in_words "$name" "$used" && { fail "more than one UBI device attached to $name"; bad=1; continue; }
+		used="$used $name"
+		in_words "$m" "$MTD_RW" && { fail "ubi$dev: underlying mtd$m ($name) is writable"; bad=1; continue; }
+		[ "$ro" = 1 ] || { fail "ubi$dev ($name): ro_mode is '${ro:-missing}', not 1; UBI write paths are not proven disabled"; bad=1; continue; }
+		[ "$pre" = 1 ] || { fail "ubi$dev ($name) cannot be accepted: marker, RAM root, MTD set or command line not verified"; bad=1; continue; }
+		UBI_MAP="$UBI_MAP $dev=$name"
+		pass "ubi$dev -> mtd$m ($name): ro_mode=1 on a read-only MTD; expected read-only attachment"
+	done
+	for v in $vols; do in_words "$v" "$devs" || { fail "UBI volume entry ubi${v}_* has no matching UBI device"; bad=1; }; done
+	[ "$cnt" -eq 0 ] && pass "no UBI device attached"
+	[ "$bad" -eq 0 ]
+}
+
+ubi_mount_gate() {
+	local src mp fs opts rest n name d bad=0
+	[ -r "$(p /proc/mounts)" ] || { fail "/proc/mounts unreadable; UBI-backed mounts not established"; return 1; }
+	while read -r src mp fs opts rest; do
+		case "$fs" in ubifs) ;; *) case "$src" in ubi*|/dev/ubi*) ;; *) continue;; esac;; esac
+		case ",$opts," in *,rw,*) fail "writable UBI-backed mount $src on $mp ($fs)"; bad=1; continue;; *,ro,*) ;; *) fail "UBI-backed mount $src on $mp has no explicit ro option"; bad=1; continue;; esac
+		[ "$fs" = ubifs ] || { fail "unexpected UBI-backed $fs mount $src on $mp"; bad=1; continue; }
+		n=''
+		case "$src" in
+			ubi[0-9]*:*) n=${src#ubi}; n=${n%%:*};;
+			ubi[0-9]*_[0-9]*|/dev/ubi[0-9]*_[0-9]*) n=${src#/dev/}; n=${n#ubi}; n=${n%%_*};;
+		esac
+		is_dec "$n" || { fail "UBI mount source $src does not identify one UBI device"; bad=1; continue; }
+		name=$(ubi_name_of "$n") || name=''
+		if [ "$name" = tp_data ] && [ "$mp" = /tmp/tp_data ]; then
+			pass "read-only ubifs $src on /tmp/tp_data is the preinit factory-data mount (not the safety proof)"
+		else
+			fail "unexpected UBI mount $src on $mp (device maps to '${name:-no accepted device}')"; bad=1
+		fi
+	done < "$(p /proc/mounts)"
+	[ -d "$(p /sys/class/block)" ] || { fail "block sysfs class missing; ubiblock exposure not established"; return 1; }
+	for d in "$(p /sys/class/block)"/ubiblock*; do
+		sys_entry "$d" || continue
+		fail "UBI block device ${d##*/} exists; not part of the expected attachments"; bad=1
+	done
+	[ "$bad" -eq 0 ]
+}
+
 case "$STAGE" in
 A)
-	root_type=$(awk '$2=="/" {t=$3} END {print t}' "$(p /proc/mounts)" 2>/dev/null)
-	case "$root_type" in rootfs|tmpfs|ramfs) pass "root filesystem is RAM ($root_type)";; *) fail "root filesystem is not a recognized RAM root ($root_type)";; esac
-	need /proc/device-tree/ax23,ram-test-read-only && pass "RAM-test DT marker present" || fail "RAM-test read-only DT marker missing"
+	pre=1
+	root_gate || pre=0
+	marker_gate || pre=0
 	[ ! -e "$(p /etc/uci-defaults/zz-stage4a-manual)" ] && pass "Stage 4a UCI-default script completed and was removed" || fail "Stage 4a UCI-default script is still pending; fail-closed manual gate must remain"
-	count=0; writable=0
-	for d in "$(p /sys/class/mtd)"/mtd[0-9]*; do
-		[ -r "$d/flags" ] || continue
-		count=$((count + 1)); flags=$(cat "$d/flags" 2>/dev/null)
-		case "$flags" in 0x*|[0-9]*) ;; *) unknown "unreadable MTD flags for $(basename "$d")"; continue;; esac
-		if [ $((flags & 0x400)) -ne 0 ]; then writable=$((writable + 1)); fi
-	done
-	[ "$count" -eq 16 ] && pass "exactly 16 MTD partitions enumerated" || fail "expected 16 MTD partitions, found $count"
-	[ "$writable" -eq 0 ] && pass "all enumerated MTD partitions are kernel-marked read-only" || fail "$writable MTD partitions remain kernel-marked writable"
-	ubi=0
-	for d in "$(p /sys/class/ubi)"/ubi[0-9]*; do [ -d "$d" ] && ubi=$((ubi + 1)); done
-	[ "$ubi" -eq 0 ] && pass "no UBI device attached" || fail "$ubi UBI device(s) attached; stop, Linux protection does not prove stock bootloader behavior"
+	mtd_gate || pre=0
+	cmdline_gate || pre=0
+	ubi_gate "$pre" || :
+	ubi_mount_gate || :
+	echo "NOTE: only data (kernel auto-attach) and tp_data (preinit) may be attached, each with ro_mode=1 on a read-only MTD. This tool never attaches or detaches UBI."
 	wireless_module_absent && pass "ath11k modules not loaded at initial read-only stage" || fail "ath11k already loaded; initial baseline is no longer valid"
 	[ "$(cfg_get nss.general.manual_activation 2>/dev/null || true)" = 1 ] && pass "manual NSS activation gate configured" || fail "manual NSS activation gate is not 1"
 	[ "$(cfg_get nss.general.wifi_offload 2>/dev/null || true)" = 0 ] && pass "Wi-Fi NSS configured disabled" || fail "wifi_offload is not explicitly 0"

@@ -254,18 +254,29 @@ with tempfile.TemporaryDirectory() as d:
        "build-refb-ramtest.sh refuses without AX23_RAMTEST_BUILD_APPROVED and changes nothing")
 
     # 4. on-device check in strict mode, against a fake sysfs/procfs
-    def device(writable):
-        f = w / ("dev-rw" if writable else "dev-ro")
+    MARKER = "all flash partitions read-only (RAM test image, not for installation)\0"
+
+    def device(writable, tag=None, marker=MARKER, ubi=(), mounts=""):
+        # ubi: (name, mtd_index, ro_mode) per attached device
+        f = w / (tag or ("dev-rw" if writable else "dev-ro"))
         (f / "proc/device-tree").mkdir(parents=True)
-        (f / "proc/device-tree/ax23,ram-test-read-only").write_text("x")
-        (f / "proc/mounts").write_text("rootfs / rootfs rw 0 0\n")
+        (f / "proc/device-tree/ax23,ram-test-read-only").write_text(marker)
+        (f / "proc/mounts").write_text("rootfs / rootfs rw 0 0\n" + mounts)
         (f / "proc/mtd").write_text("dev: size erasesize name\n")
-        for i, n in enumerate(("0:SBL1", "0:APPSBLENV", "rootfs", "data")):
+        for i, n in enumerate(("0:SBL1", "0:APPSBLENV", "rootfs", "data", "tp_data")):
             m = f / f"sys/class/mtd/mtd{i}"
             m.mkdir(parents=True)
             (m / "name").write_text(n + "\n")
-            (m / "flags").write_text("0x400\n" if writable and n == "rootfs" else "0x0\n")
+            (m / "flags").write_text("0x400\n" if writable and n in ("rootfs", writable) else "0x0\n")
         (f / "sys/class/ubi").mkdir(parents=True)
+        (f / "sys/class/ubi/version").write_text("1\n")
+        for num, (_, mtd, ro) in enumerate(ubi):
+            u = f / f"sys/class/ubi/ubi{num}"
+            u.mkdir()
+            (u / "mtd_num").write_text(f"{mtd}\n")
+            if ro is not None:
+                (u / "ro_mode").write_text(f"{ro}\n")
+            (f / f"sys/class/ubi/ubi{num}_0").mkdir()
         bindir = f / "bin"
         bindir.mkdir()
         for tool in ("dmesg", "iw", "uname"):
@@ -284,6 +295,28 @@ with tempfile.TemporaryDirectory() as d:
     r = device(True)
     ok(r.returncode != 0 and "FAIL: rootfs must be read-only in the RAM-test image" in r.stdout,
        "ax23-ramboot-check.sh early: one writable partition in a marked DT -> FAIL")
+
+    # 4b. narrow read-only UBI exception (data auto-attach, tp_data preinit)
+    TP = "ubi1:tp_data /tmp/tp_data ubifs ro,relatime 0 0\n"
+    r = device(False, "ubi-ok", ubi=(("data", 3, "1"), ("tp_data", 4, "1")), mounts=TP)
+    ok(r.returncode == 0 and "PASS: ubi0 on data is attached read-only" in r.stdout
+       and "PASS: ubi1 on tp_data is attached read-only" in r.stdout and "failures=0" in r.stdout,
+       "ax23-ramboot-check.sh early: read-only data + tp_data UBI with verified marker -> PASS")
+    for tag, kw, want in (
+        ("ubi-ro0", dict(ubi=(("tp_data", 4, "0"),)), "ro_mode is '0', not 1"),
+        ("ubi-romissing", dict(ubi=(("tp_data", 4, None),)), "ro_mode is 'missing', not 1"),
+        ("ubi-rootfs", dict(ubi=(("rootfs", 2, "1"),)), "attached to unexpected MTD rootfs"),
+        ("ubi-badmtd", dict(ubi=(("tp_data", "x", "1"),)), "mtd_num missing or malformed"),
+        ("ubi-dup", dict(ubi=(("tp_data", 4, "1"), ("tp_data", 4, "1"))), "more than one UBI device on tp_data"),
+        ("ubi-marker", dict(marker="x", ubi=(("tp_data", 4, "1"),)), "attached without the verified RAM-test marker"),
+        ("ubi-rwmount", dict(ubi=(("tp_data", 4, "1"),), mounts="ubi0:tp_data /tmp/tp_data ubifs rw 0 0\n"),
+         "writable UBI-backed mount ubi0:tp_data"),
+    ):
+        r = device(False, tag, **kw)
+        ok(r.returncode != 0 and want in r.stdout, f"ax23-ramboot-check.sh early: UBI negative control {tag} -> FAIL")
+    r = device("tp_data", "ubi-rwmtd", ubi=(("tp_data", 4, "1"),))
+    ok(r.returncode != 0 and "underlying tp_data is writable" in r.stdout,
+       "ax23-ramboot-check.sh early: UBI on a writable MTD -> FAIL")
 
 print("RESULT:", "ALL PASS" if fails == 0 else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

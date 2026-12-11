@@ -39,11 +39,35 @@ dmesg | grep -iE 'ubi|mtd|nand|spinand|EROFS|read-only' | mask | tail -30
 sec "switch family (identifies your hardware batch)"
 dmesg | grep -iE 'rtl8365mb|RTL8367|realtek' | mask | head -10
 
-sec "UBI attachment (should be none in a RAM boot)"
-if ls /sys/class/ubi/ 2>/dev/null | grep -q ubi; then
-  ls /sys/class/ubi/; for u in /sys/class/ubi/ubi[0-9]; do [ -d $u ] && echo "$u mtd_num=$(cat $u/mtd_num)"; done
-  echo "WARN: UBI attached - ubihealthd may scrub (write) blocks. Stop it: /etc/init.d/ubihealthd stop"
-else pass "no UBI device attached"; fi
+sec "UBI attachment (RAM test: only read-only data/tp_data; authoritative gate is ax23-stage-capture.sh A)"
+# data = kernel auto-attach (no ubi.mtd=), tp_data = preinit factory-MAC mount.
+# Accepted only with the exact RAM-test marker, ro_mode=1 and a read-only MTD:
+# UBI then refuses every write/erase/markbad (-EROFS) and so does the MTD layer.
+MARK=$(tr -d '\000' < /proc/device-tree/ax23,ram-test-read-only 2>/dev/null)
+MARK_OK=0; [ "$MARK" = "all flash partitions read-only (RAM test image, not for installation)" ] && MARK_OK=1
+[ $STRICT = 1 ] && { [ $MARK_OK = 1 ] && pass "RAM-test marker value verified" || fail "RAM-test marker has an unexpected value"; }
+nubi=0; used=
+for u in /sys/class/ubi/*; do
+  { [ -e "$u" ] || [ -L "$u" ]; } || continue
+  b=${u##*/}
+  case "$b" in version) continue;; ubi*_*) continue;; ubi*) ;; *) fail "unexpected UBI sysfs entry $b"; continue;; esac
+  nubi=$((nubi+1)); m=$(cat $u/mtd_num 2>/dev/null); ro=$(cat $u/ro_mode 2>/dev/null)
+  case "$m" in ''|*[!0-9]*) fail "$b: mtd_num missing or malformed"; continue;; esac
+  n=$(cat /sys/class/mtd/mtd$m/name 2>/dev/null); f=$(cat /sys/class/mtd/mtd$m/flags 2>/dev/null)
+  echo "$b mtd_num=$m name=${n:-?} ro_mode=${ro:-?} mtd_flags=${f:-?}"
+  if [ $STRICT != 1 ] || [ $MARK_OK != 1 ]; then fail "$b attached without the verified RAM-test marker; do not run the RAM-test procedure"; continue; fi
+  case "$n" in data|tp_data) ;; *) fail "$b attached to unexpected MTD ${n:-?}"; continue;; esac
+  case " $used " in *" $n "*) fail "more than one UBI device on $n"; continue;; esac; used="$used $n"
+  case "$f" in 0x|0x*[!0-9a-fA-F]*|'') fail "$b: MTD flags missing or malformed"; continue;; 0x*) ;; *) fail "$b: MTD flags malformed"; continue;; esac
+  [ $(( f & 0x400 )) -eq 0 ] || { fail "$b: underlying $n is writable"; continue; }
+  [ "$ro" = 1 ] || { fail "$b ($n): ro_mode is '${ro:-missing}', not 1"; continue; }
+  pass "$b on $n is attached read-only (ro_mode=1, MTD read-only)"
+done
+[ $nubi -eq 0 ] && pass "no UBI device attached"
+while read -r src mp fs opts rest; do
+  case "$fs:$src" in ubifs:*|*:ubi*|*:/dev/ubi*) ;; *) continue;; esac
+  case ",$opts," in *,ro,*) echo "UBI-backed mount (read-only): $src on $mp ($fs)";; *) fail "writable UBI-backed mount $src on $mp";; esac
+done < /proc/mounts
 
 [ "$MODE" = early ] && { echo; echo "early checks done, failures=$FAIL"; exit $FAIL; }
 

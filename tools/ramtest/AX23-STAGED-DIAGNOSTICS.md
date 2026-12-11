@@ -42,7 +42,7 @@ later gate. The evidence files remain on the PC.
 
 | Stage | What the capture verifies | Separate operator action, if any |
 | --- | --- | --- |
-| A | RAM root, the RAM-test DT marker, exactly 16 MTD partitions with the Linux `MTD_WRITEABLE` flag clear, no attached UBI, no ath11k module loaded, and manual NSS/Wi-Fi-offload defaults | Initial observation only. Do not continue if a partition is writable or UBI is attached. Linux MTD flags do not establish stock bootloader TFTP, RAM execution, bootcount, or environment-write behavior. |
+| A | RAM root, the RAM-test DT marker, the exact 16 AX23 v2 MTD names with the Linux `MTD_WRITEABLE` flag clear, no `ubi.mtd=`/`ubi.block=` on the command line, only the expected read-only UBI attachments (`data`, `tp_data`), no writable UBI-backed mount or `ubiblock`, no ath11k module loaded, and manual NSS/Wi-Fi-offload defaults | Initial observation only. Do not continue if a partition is writable, or if any UBI evidence is unexpected, missing or malformed. Linux MTD flags do not establish stock bootloader TFTP, RAM execution, bootcount, or environment-write behavior. |
 | B | Live NSS 12.2 identity, advancing heartbeat, started firmware ports, VLAN/DSA NSS nodes, ECM loaded, active datapath verdict, nonzero extra pbuf configuration, and `manual_activation=0` for this boot | With UART/recovery console attached, explicitly clear only the volatile flag, start NSS, then restart networking. Never run `uci commit`. These commands can disrupt Ethernet; the tool only prints them. |
 | C | Software and hardware software-flow-offload UCI settings explicitly zero, and no current nft flowtable | Keep firewall/flowtable configuration fixed. Direct administrative nft changes can add a table after this snapshot; that unsupported operation remains outside this protection model. |
 | D | Rechecks B/C, verifies no ath11k/ath11k_ahb/ath11k_pci module is loaded, requires Wi-Fi NSS disabled, then directly reads pre-ath11k `MemAvailable` | This is M1. Proceed only at or above **37 MiB (37,888 kB)**. The tool withholds M1 if the wired plane or any prerequisite is incomplete. |
@@ -84,8 +84,25 @@ change live state and remain explicit operator actions under the handoff.
   protection for this booted DT. They do not prove stock U-Boot behavior.
 * An initramfs consumes RAM. Stage D/H measurements from the RAM-test image
   are not installed-firmware memory measurements.
-* The UBI check is observational. If a UBI device is present, stop; do not
-  ask the tool to detach it.
+* The UBI check is observational and narrow. The RAM-only image attaches two
+  partitions by itself: `data` through the kernel's `ubi_auto_attach()` (OpenWrt
+  patch 490, only without `ubi.mtd=`) and `tp_data` through
+  `/lib/preinit/09_mount_tp_data` (factory MAC, ubifs `ro` at `/tmp/tp_data`).
+  The AX21 v5 RAM-test UART log shows exactly these two as ubi0/mtd15 and
+  ubi1/mtd13. Stage A accepts each only when all of the following hold: the
+  exact RAM-test marker value is present; the root is a RAM root; all 16
+  expected MTDs are present and non-writable; `mtd_num` maps the device to
+  that partition; and `/sys/class/ubi/ubiN/ro_mode` is `1`. In pinned Linux
+  6.18.55, `io_init()` forces `ro_mode` when the MTD lacks `MTD_WRITEABLE`.
+  `ubi_io_write`, `ubi_io_sync_erase` and `ubi_io_mark_bad` then return
+  `-EROFS`, `ubi_thread` idles, autoresize is skipped, and fastmap is not built.
+  The MTD layer refuses erase, write and markbad independently, so scrub
+  requests from `ubihealthd` cannot reach flash. A read-only ubifs mount is
+  recorded but is never the proof. Any other device, a duplicate, `ro_mode`
+  other than `1`, a malformed or missing `mtd_num`/`ro_mode`/flags value, an
+  orphan volume entry, a `ubiblock` device, or a writable or unexpected
+  UBI-backed mount fails the stage. The tool never attaches, detaches or
+  stops anything.
 * The script does not maintain a persistent state file. Stages after D require
   the operator to carry the timestamped, same-image M1 record forward.
 * Stage J counter snapshots are cumulative. Only a before/after delta during a
@@ -101,7 +118,9 @@ Run the sanitized workflow fixtures from the repository root:
 python3 tests/host/test_ax23_stage_capture.py
 ```
 
-The fixtures cover valid read-only boot, writable NAND and UBI negative
-controls, incomplete NSS/M1 rejection, M1 ordering, nft flowtable conflict,
+The fixtures cover valid read-only boot, the accepted read-only `data`/`tp_data`
+attachments, writable NAND and UBI negative controls (ro_mode, malformed or
+missing sysfs, unexpected or duplicate devices, writable or unexpected mounts,
+ubiblock, marker/root/command-line evidence), incomplete NSS/M1 rejection, M1 ordering, nft flowtable conflict,
 ath11k/debug-mask ordering, radio count, M2 floors, non-activating Stage I,
 and the distinction between cumulative counters and measured deltas.

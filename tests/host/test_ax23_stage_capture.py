@@ -11,6 +11,13 @@ from pathlib import Path
 TOP = Path(__file__).resolve().parents[2]
 SCRIPT = TOP / "tools/ramtest/ax23-stage-capture.sh"
 IMAGE = "a" * 64
+MARKER = b"all flash partitions read-only (RAM test image, not for installation)\0"
+# ipq5018-archer-ax23-v2.dts order; the AX21 v5 RAM-test UART log shows
+# ubi0 = mtd15 "data" (kernel auto-attach) and ubi1 = mtd13 (tp_data, preinit).
+MTD_NAMES = ("0:SBL1", "0:MIBIB", "0:BOOTCONFIG", "0:BOOTCONFIG1", "0:QSEE", "0:DEVCFG",
+             "0:CDT", "0:APPSBLENV", "0:APPSBL", "0:ART", "0:TRAINING", "rootfs",
+             "rootfs_1", "tp_data", "radio", "data")
+TP_DATA_MOUNT = "ubi1:tp_data /tmp/tp_data ubifs ro,relatime,assert=read-only,ubi=1,vol=0 0 0\n"
 NSS_ACTIVE = """NSS offload status: active
   firmware:    12.2-156-MP.R (fw_mask 0x3, heartbeat 1591 pkts/s)
   DSA nodes:   one firmware node per switch port
@@ -28,20 +35,24 @@ class StageCaptureTests(unittest.TestCase):
         for path in (
             "tmp/sysinfo", "proc/device-tree", "proc/sys/dev/nss/n2hcfg",
             "sys/class/mtd", "sys/class/ubi", "sys/module/ath11k/parameters",
-            "sys/class/ieee80211", "etc", "sbin", "usr/sbin",
+            "sys/class/ieee80211", "sys/class/block", "etc", "sbin", "usr/sbin",
         ):
             (self.root / path).mkdir(parents=True, exist_ok=True)
         (self.root / "tmp/sysinfo/board_name").write_text("tplink,archer-ax23-v2\n")
         (self.root / "etc/openwrt_release").write_text('DISTRIB_REVISION="test-rev"\n')
-        (self.root / "proc/device-tree/ax23,ram-test-read-only").write_bytes(b"\0")
+        (self.root / "proc/device-tree/ax23,ram-test-read-only").write_bytes(MARKER)
         (self.root / "proc/mounts").write_text("rootfs / rootfs rw 0 0\n")
+        (self.root / "proc/cmdline").write_text("console=ttyMSM0,115200n8 root=/dev/ubiblock0_1 coherent_pool=2M\n")
+        (self.root / "sys/class/ubi/version").write_text("1\n")
+        (self.root / "sys/class/block/mtdblock9").mkdir()
         (self.root / "proc/meminfo").write_text("MemTotal: 250000 kB\nMemAvailable: 70000 kB\n")
         (self.root / "proc/modules").write_text("")
-        for index in range(16):
+        for index, name in enumerate(MTD_NAMES):
             part = self.root / f"sys/class/mtd/mtd{index}"
             part.mkdir()
             (part / "flags").write_text("0x0\n")
-            (part / "name").write_text(f"partition{index}\n")
+            (part / "name").write_text(f"{name}\n")
+            (self.root / f"sys/class/mtd/mtd{index}ro").mkdir()  # read-only char node, no attributes
         (self.root / "proc/sys/dev/nss/n2hcfg/extra_pbuf_core0").write_text("18432\n")
         self.write_uci()
         self.write_nft("")
@@ -49,6 +60,10 @@ class StageCaptureTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def reset(self):
+        self.tmp.cleanup()
+        self.setUp()
 
     def write_uci(self, flow="0", hw="0", wifi="0", manual="1"):
         script = self.root / "sbin/uci"
@@ -75,6 +90,26 @@ class StageCaptureTests(unittest.TestCase):
         script.write_text("#!/bin/sh\ncat <<'EOF'\n" + output + "EOF\n")
         script.chmod(0o755)
 
+    def add_ubi(self, dev, mtd, ro="1", volumes=(0,)):
+        d = self.root / f"sys/class/ubi/ubi{dev}"
+        d.mkdir()
+        if mtd is not None:
+            (d / "mtd_num").write_text(f"{mtd}\n")
+        if ro is not None:
+            (d / "ro_mode").write_text(f"{ro}\n")
+        for vol in volumes:
+            (self.root / f"sys/class/ubi/ubi{dev}_{vol}").mkdir()
+        return d
+
+    def add_expected_ubi(self):
+        self.add_ubi(0, 15)  # data, kernel ubi_auto_attach()
+        self.add_ubi(1, 13)  # tp_data, /lib/preinit/09_mount_tp_data
+        self.add_mount(TP_DATA_MOUNT)
+
+    def add_mount(self, line):
+        with (self.root / "proc/mounts").open("a") as f:
+            f.write(line)
+
     def run_stage(self, stage, *, extra=None, phase=None):
         env = os.environ.copy()
         env.update({
@@ -84,7 +119,8 @@ class StageCaptureTests(unittest.TestCase):
         })
         if extra:
             env.update(extra)
-        cmd = ["sh", str(SCRIPT), stage]
+        # AX23_STAGE_SHELL="busybox sh" runs the collector under the router's ash.
+        cmd = os.environ.get("AX23_STAGE_SHELL", "sh").split() + [str(SCRIPT), stage]
         if phase:
             cmd.append(phase)
         return subprocess.run(cmd, text=True, capture_output=True, env=env)
@@ -110,7 +146,186 @@ class StageCaptureTests(unittest.TestCase):
         r = self.run_stage("A")
         self.assertEqual(r.returncode, 1)
         self.assertIn("kernel-marked writable", r.stdout)
-        self.assertIn("UBI device(s) attached", r.stdout)
+        self.assertIn("ubi0: mtd_num missing or malformed", r.stdout)
+
+    # --- narrow read-only UBI exception: positive controls ---------------
+    def assertStageA(self, ok, *needles):
+        r = self.run_stage("A")
+        self.assertEqual(r.returncode, 0 if ok else 1, r.stdout + r.stderr)
+        self.assertIn("STAGE RESULT: PASS" if ok else "STAGE RESULT: FAIL", r.stdout)
+        for n in needles:
+            self.assertIn(n, r.stdout)
+        return r
+
+    def test_A_accepts_expected_read_only_data_and_tp_data(self):
+        self.add_expected_ubi()
+        r = self.assertStageA(True,
+            "ubi0 -> mtd15 (data): ro_mode=1 on a read-only MTD",
+            "ubi1 -> mtd13 (tp_data): ro_mode=1 on a read-only MTD",
+            "preinit factory-data mount (not the safety proof)")
+        self.assertNotIn("FAIL:", r.stdout)
+
+    def test_A_accepts_tp_data_only_and_numbering_independent(self):
+        self.add_ubi(3, 13, volumes=(0, 1))
+        self.add_mount("ubi3:tp_data /tmp/tp_data ubifs ro,relatime 0 0\n")
+        self.assertStageA(True, "ubi3 -> mtd13 (tp_data)")
+
+    def test_A_ignores_mtd_ro_char_nodes_and_ubi_version(self):
+        self.assertStageA(True, "exactly 16 MTD partitions", "no UBI device attached")
+
+    # --- negative controls: kernel state ---------------------------------
+    def test_A_rejects_ubi_not_in_ro_mode(self):
+        self.add_expected_ubi()
+        (self.root / "sys/class/ubi/ubi1/ro_mode").write_text("0\n")
+        self.assertStageA(False, "ubi1 (tp_data): ro_mode is '0', not 1")
+
+    def test_A_rejects_missing_or_malformed_ro_mode(self):
+        for value in (None, "", "1 1", "yes", "01"):
+            with self.subTest(ro_mode=value):
+                self.reset()
+                self.add_ubi(1, 13, ro=value)
+                self.assertStageA(False, "ro_mode is")
+
+    def test_A_rejects_malformed_or_missing_mtd_num(self):
+        for value in (None, "", "abc", "13 15", "-1", "0x0d"):
+            with self.subTest(mtd_num=value):
+                self.reset()
+                self.add_ubi(1, value)
+                self.assertStageA(False, "mtd_num missing or malformed")
+
+    def test_A_rejects_mtd_num_without_verified_partition(self):
+        self.add_ubi(1, 42)
+        self.assertStageA(False, "mtd_num=42 is not a verified MTD partition")
+
+    def test_A_rejects_unexpected_ubi_attachment(self):
+        for mtd, name in ((11, "rootfs"), (12, "rootfs_1"), (14, "radio"), (9, "0:ART")):
+            with self.subTest(name=name):
+                self.reset()
+                self.add_expected_ubi()
+                self.add_ubi(2, mtd)
+                self.assertStageA(False, f"attached to unexpected MTD {mtd} ({name})")
+
+    def test_A_rejects_two_devices_on_one_expected_partition(self):
+        self.add_ubi(0, 13)
+        self.add_ubi(1, 13)
+        self.assertStageA(False, "more than one UBI device attached to tp_data")
+
+    def test_A_rejects_writable_underlying_partition(self):
+        self.add_expected_ubi()
+        (self.root / "sys/class/mtd/mtd13/flags").write_text("0x400\n")
+        self.assertStageA(False, "kernel-marked writable", "underlying mtd13 (tp_data) is writable")
+
+    def test_A_rejects_malformed_mtd_flags(self):
+        for value in ("", "0x", "1024", "0xZZ", "0x400 0x0", "0x00000000400"):
+            with self.subTest(flags=value):
+                self.reset()
+                self.add_expected_ubi()
+                (self.root / "sys/class/mtd/mtd15/flags").write_text(value + "\n")
+                self.assertStageA(False, "MTD flags missing or malformed for mtd15")
+
+    def test_A_rejects_partition_set_mismatch(self):
+        (self.root / "sys/class/mtd/mtd14/name").write_text("tp_data\n")
+        self.assertStageA(False, "MTD partition set mismatch", "tp_data(x2)", "radio(x0)")
+
+    def test_A_rejects_unexpected_sysfs_entries(self):
+        for entry in ("ubiX", "ubi0_x", "foo", "ubi1_0_1"):
+            with self.subTest(entry=entry):
+                self.reset()
+                self.add_expected_ubi()
+                (self.root / "sys/class/ubi" / entry).mkdir()
+                self.assertStageA(False, f"unexpected UBI sysfs entry {entry}")
+        self.reset()
+        (self.root / "sys/class/mtd/mtdfoo").mkdir()
+        self.assertStageA(False, "unexpected MTD sysfs entry mtdfoo")
+
+    def test_A_rejects_orphan_volume_entry(self):
+        (self.root / "sys/class/ubi/ubi5_0").mkdir()
+        self.assertStageA(False, "UBI volume entry ubi5_* has no matching UBI device")
+
+    def test_A_rejects_ubiblock_exposure(self):
+        self.add_expected_ubi()
+        (self.root / "sys/class/block/ubiblock1_0").mkdir()
+        self.assertStageA(False, "UBI block device ubiblock1_0 exists")
+
+    # --- negative controls: mounts ---------------------------------------
+    def test_A_rejects_writable_ubi_backed_mount(self):
+        self.add_ubi(0, 15)
+        self.add_ubi(1, 13)
+        self.add_mount("ubi1:tp_data /tmp/tp_data ubifs rw,relatime 0 0\n")
+        self.assertStageA(False, "writable UBI-backed mount ubi1:tp_data")
+
+    def test_A_rejects_mount_without_explicit_ro(self):
+        self.add_ubi(1, 13)
+        self.add_mount("ubi1:tp_data /tmp/tp_data ubifs relatime 0 0\n")
+        self.assertStageA(False, "has no explicit ro option")
+
+    def test_A_rejects_unexpected_or_ambiguous_ubi_mounts(self):
+        cases = (
+            ("ubi0:data /mnt ubifs ro 0 0\n", "device maps to 'data'"),
+            ("ubi1:tp_data /overlay ubifs ro 0 0\n", "unexpected UBI mount ubi1:tp_data on /overlay"),
+            ("ubi:tp_data /tmp/tp_data ubifs ro 0 0\n", "does not identify one UBI device"),
+            ("/dev/ubiblock1_0 /rom squashfs ro 0 0\n", "unexpected UBI-backed squashfs mount"),
+        )
+        for line, needle in cases:
+            with self.subTest(line=line):
+                self.reset()
+                self.add_ubi(0, 15)
+                self.add_ubi(1, 13)
+                self.add_mount(line)
+                self.assertStageA(False, needle)
+
+    def test_A_read_only_mount_alone_does_not_establish_safety(self):
+        # A ro ubifs mount on a device whose kernel ro_mode is 0 must still fail.
+        self.add_ubi(1, 13, ro="0")
+        self.add_mount(TP_DATA_MOUNT)
+        r = self.assertStageA(False, "ro_mode is '0', not 1")
+        self.assertIn("device maps to 'no accepted device'", r.stdout)
+
+    # --- negative controls: incomplete evidence --------------------------
+    def test_A_rejects_ubi_without_verified_marker(self):
+        for marker in (None, b"x\0", b""):
+            with self.subTest(marker=marker):
+                self.reset()
+                self.add_expected_ubi()
+                m = self.root / "proc/device-tree/ax23,ram-test-read-only"
+                if marker is None:
+                    m.unlink()
+                else:
+                    m.write_bytes(marker)
+                self.assertStageA(False, "cannot be accepted: marker, RAM root, MTD set or command line not verified")
+
+    def test_A_rejects_ubi_when_root_is_not_ram(self):
+        self.add_expected_ubi()
+        self.add_mount("overlayfs:/overlay / overlay rw,noatime 0 0\n")
+        self.assertStageA(False, "not a recognized RAM root (overlay)", "cannot be accepted")
+
+    def test_A_rejects_explicit_ubi_command_line(self):
+        for arg in ("ubi.mtd=rootfs", "ubi.block=0,rootfs"):
+            with self.subTest(arg=arg):
+                self.reset()
+                self.add_expected_ubi()
+                (self.root / "proc/cmdline").write_text(f"console=ttyMSM0 {arg}\n")
+                self.assertStageA(False, "requests ubi.mtd=/ubi.block=", "cannot be accepted")
+
+    def test_A_fails_on_missing_evidence_sources(self):
+        import shutil
+        for rel, needle in (("proc/cmdline", "/proc/cmdline unreadable"),
+                            ("sys/class/ubi", "UBI sysfs class missing"),
+                            ("sys/class/block", "block sysfs class missing"),
+                            ("sys/class/mtd", "MTD sysfs class missing"),
+                            ("proc/mounts", "/proc/mounts unreadable")):
+            with self.subTest(missing=rel):
+                self.reset()
+                target = self.root / rel
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+                self.assertStageA(False, needle)
+
+    def test_collector_never_attaches_detaches_or_mounts(self):
+        import re
+        code = [l for l in SCRIPT.read_text().splitlines() if not l.lstrip().startswith("#")]
+        body = "\n".join(code)
+        self.assertIsNone(re.search(r"\b(ubiattach|ubidetach|ubimkvol|ubirmvol|ubiupdatevol|ubiformat|ubirename)\b", body))
+        self.assertIsNone(re.search(r"(^|[;&|(]\s*)(u?mount|mtd|flash_erase|nandwrite)\s", body, re.M))
 
     def test_A_rejects_pending_stage4a_defaults(self):
         pending = self.root / "etc/uci-defaults/zz-stage4a-manual"
