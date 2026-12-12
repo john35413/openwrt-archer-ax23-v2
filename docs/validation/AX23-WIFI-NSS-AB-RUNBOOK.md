@@ -68,9 +68,7 @@ sh ax23-validate.sh E on-5g-wan-r1-after  > after.txt
 python3 ax23_report.py offload before.txt after.txt
 ```
 
-- **Accept only `ACCELERATED`.** It requires that the wifili packet counters advanced and that ECM `accelerated_count` rose during the flow.
-- **`HOST-PATH`:** wifili flat, or ECM flat. The traffic silently stayed on the host path. Record it as a negative result.
-- **`MIXED`:** the host netdev counters grew more than wifili.
+- WIFILI-ACTIVITY means paired packet counters advanced. Record the traffic direction, radio interface and byte deltas for the specific ECM rule during the controlled flow. Exit 2 requires operator attribution. A flat accelerated_count can include existing accelerated flows. Host and NSS statistics can count the same packets.
 - **`UNKNOWN`:** the counters are missing or reset.
 - `OFFLOAD ACTIVE`, `nss_offload=1` or cumulative non-zero counters on their own are **never** accepted.
 
