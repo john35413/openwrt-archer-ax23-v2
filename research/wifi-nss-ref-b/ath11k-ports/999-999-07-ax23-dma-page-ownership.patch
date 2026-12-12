@@ -1,0 +1,18 @@
+Subject: [PATCH] ath11k: nss: track coherent TX page ownership by CPU pointer
+
+dma_alloc_coherent() reports failure with a NULL CPU pointer. Its DMA
+output is not an allocation flag, including after an unsuccessful call.
+Match the allocation test in ath11k_nss_tx_desc_mem_alloc() on unwind.
+The release path already clears the CPU pointer after freeing the page.
+
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -2855,7 +2855,7 @@ static void ath11k_nss_tx_desc_mem_free(struct ath11k_base *ab)
+ 	int i;
+ 
+ 	for (i = 0; i < ATH11K_NSS_MAX_NUMBER_OF_PAGE; i++) {
+-		if (!ab->nss.tx_desc_paddr[i])
++		if (!ab->nss.tx_desc_vaddr[i])
+ 			continue;
+ 
+ 		dma_free_coherent(ab->dev,
