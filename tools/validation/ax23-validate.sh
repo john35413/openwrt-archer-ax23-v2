@@ -269,14 +269,21 @@ EOF
 }
 
 soak() { # soak INTERVAL COUNT [FLOOR_KIB]: read-only sampling with stop conditions
-	local iv=$1 cnt=$2 floor=${3:-16384} i=0 low=0 a rec0 rec t
+	local iv=$1 cnt=$2 floor=${3:-16384} i=0 low=0 a row rec0 rec t
 	case "$iv:$cnt:$floor" in *[!0-9:]*|:*|*::*) usage ;; esac
+	[ "$cnt" -gt 0 ] || usage
 	rec0=$(klog | grep -Eic 'firmware crashed|start recovery|recovery started|wdog bite' || true)
 	echo "utc,uptime_s,MemAvailable,MemFree,Shmem,Slab,SReclaimable,SUnreclaim,VmallocUsed,order10_free,temp_max_mC"
 	while [ "$i" -lt "$cnt" ]; do
-		a=$(mem MemAvailable)
+		row=$(awk '
+			BEGIN {n=split("MemAvailable MemFree Shmem Slab SReclaimable SUnreclaim VmallocUsed", fields, " ")}
+			$2 ~ /^[0-9]+$/ && $3 == "kB" {sub(/:$/, "", $1); value[$1]=$2}
+			END {for (j=1;j<=n;j++) printf "%s%s", (j==1 ? "" : ","), value[fields[j]]}
+		' "$(p /proc/meminfo)") || { echo "UNKNOWN: meminfo unreadable"; exit 2; }
+		a=${row%%,*}
+		[ -n "$a" ] || { echo "UNKNOWN: MemAvailable missing"; exit 2; }
 		t=$(cat "$(p /sys/class/thermal)"/thermal_zone*/temp 2>/dev/null | sort -n | tail -1)
-		echo "$(date -u '+%H:%M:%S' 2>/dev/null),$(cut -d' ' -f1 "$(p /proc/uptime)" 2>/dev/null),$a,$(mem MemFree),$(mem Shmem),$(mem Slab),$(mem SReclaimable),$(mem SUnreclaim),$(mem VmallocUsed),$(awk '{print $NF; exit}' "$(p /proc/buddyinfo)" 2>/dev/null),${t:-NA}"
+		echo "$(date -u '+%H:%M:%S' 2>/dev/null),$(cut -d' ' -f1 "$(p /proc/uptime)" 2>/dev/null),$row,$(awk '{print $NF; exit}' "$(p /proc/buddyinfo)" 2>/dev/null),${t:-NA}"
 		[ -n "$a" ] && [ "$a" -lt "$floor" ] && low=$((low + 1)) || low=0
 		[ "$low" -ge 3 ] && { echo "STOP: MemAvailable below $floor kB for 3 consecutive samples"; exit 1; }
 		klog | grep -Eqi 'out of memory|oom-kill|page allocation failure' && { echo "STOP: OOM or allocation failure in kernel log"; exit 1; }

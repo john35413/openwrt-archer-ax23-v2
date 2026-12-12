@@ -158,6 +158,15 @@ class ValidateShell(unittest.TestCase):
                 self.assertIn("SOAK: 3 samples completed", r.stdout)
                 self.assertEqual(r.returncode, 0)
 
+    def test_missing_memory_cannot_pass_soak(self):
+        for sh in shells():
+            with tempfile.TemporaryDirectory() as td:
+                fixture = tree(Path(td))
+                (fixture / "proc/meminfo").write_text("MemFree: 45000 kB\n")
+                result = run(sh, fixture, "soak", "0", "1")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("UNKNOWN: MemAvailable", result.stdout)
+
     def test_static_read_only(self):
         src = VALIDATE.read_text()
         body = re.sub(r"\nsteps\(\) \{.*?\n\}\n", "\n", src, flags=re.S)  # printed operator text only
