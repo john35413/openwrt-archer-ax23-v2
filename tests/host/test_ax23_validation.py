@@ -274,10 +274,10 @@ class Report(unittest.TestCase):
         return R.offload_verdict(self.SNAP.format(**b), self.SNAP.format(**a))[0]
 
     def test_offload_verdicts(self):
-        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=9, w=900000, h=50)), "ACCELERATED")
-        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=1, w=10, h=900000)), "HOST-PATH")
-        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=1, w=5000, h=50)), "HOST-PATH")
-        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=3, w=500, h=900000)), "MIXED")
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=9, w=900000, h=50)), "WIFILI-ACTIVITY")
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=1, w=10, h=900000)), "UNKNOWN")
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=1, w=5000, h=50)), "WIFILI-ACTIVITY")
+        self.assertEqual(self.verdict(dict(ecm=1, w=10, h=5), dict(ecm=3, w=500, h=900000)), "WIFILI-ACTIVITY")
         self.assertEqual(self.verdict(dict(ecm=1, w=900, h=5), dict(ecm=3, w=10, h=50)), "UNKNOWN")
         self.assertEqual(R.offload_verdict("nss-status: OFFLOAD ACTIVE\n", "nss-status: OFFLOAD ACTIVE\n")[0], "UNKNOWN")
 

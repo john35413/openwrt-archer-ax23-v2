@@ -338,24 +338,18 @@ def counters(text):
 def offload_verdict(before, after):
     b, a = counters(before), counters(after)
     d = {k: a[k] - b[k] for k in a if k in b and a[k] != b[k]}
-    wifili = {k: v for k, v in d.items() if k.startswith("wifili.") and re.search(r"(rx|tx).*pkts|packets", k)}
-    ecm = {k: v for k, v in d.items() if k.startswith("accelerated_count") or "accelerated_count" in k}
-    host = {k: v for k, v in d.items() if k.startswith("host.")}
-    if not any(k.startswith("wifili.") for k in a):
-        return "UNKNOWN", "no wifili counters in the snapshots (Wi-Fi NSS not registered or stats unavailable)", d
-    if not any("accelerated_count" in k for k in a):
-        return "UNKNOWN", "no ECM accelerated_count in the snapshots", d
-    if any(v < 0 for v in wifili.values()):
-        return "UNKNOWN", "a wifili counter decreased (reset or reboot between snapshots)", d
-    if sum(v for v in wifili.values() if v > 0) == 0:
-        return "HOST-PATH", "wifili packet counters did not advance during the flow", d
-    if sum(ecm.values()) <= 0:
-        return "HOST-PATH", "wifili moved but ECM accelerated no new connection", d
-    hostpk = sum(v for v in host.values() if v > 0)
-    nsspk = sum(v for v in wifili.values() if v > 0)
-    if hostpk > nsspk:
-        return "MIXED", f"host netdev packets ({hostpk}) exceed wifili packets ({nsspk}); traffic largely on the host path", d
-    return "ACCELERATED", f"wifili +{nsspk} packets and ECM +{sum(ecm.values())} accelerated during the flow", d
+    # Only paired payload counters provide a delta. Error/drop counters also
+    # contain "packets" on some firmware versions.
+    keys = {"wifili." + k for k in ("rx_pkts", "tx_pkts", "rx_packets", "tx_packets")}
+    paired = keys & a.keys() & b.keys()
+    gauges = [k for k in a.keys() & b.keys() if k.endswith("/accelerated_count")]
+    if not paired or not gauges:
+        return "UNKNOWN", "matching packet counters and ECM gauges required in both captures", d
+    if any(a[k] < b[k] for k in paired):
+        return "UNKNOWN", "packet counter reset between captures", d
+    if any(a[k] > b[k] for k in paired):
+        return "WIFILI-ACTIVITY", "radio counters advanced; attribute the test flow using its ECM rule and byte deltas", d
+    return "UNKNOWN", "no traffic registered by the paired radio counters", d
 
 
 def cmd_offload(args):
@@ -363,7 +357,7 @@ def cmd_offload(args):
     print(f"VERDICT: {v}: {why}")
     for k in sorted(d):
         print(f"  {k}: {d[k]:+d}")
-    return 0 if v == "ACCELERATED" else (2 if v == "UNKNOWN" else 1)
+    return 2  # snapshots alone cannot establish flow ownership
 
 
 # ------------------------------------------------------------------ memtrace / memdelta
