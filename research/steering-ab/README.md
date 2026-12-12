@@ -102,3 +102,20 @@ The run aborts and restores if MemAvailable drops below `--min-avail-kb` (defaul
 
 ## 7. Credit
 An earlier untracked prototype (`tools/ax23-rps-trial.sh` with its test, in the `research-v081-rps-trial` worktree) explored the same RPS trial idea; this harness generalises it and was written separately. The client tool `ax23-ab-client.py` and the snapshot tool come from the existing repository.
+
+## 5. Dec 12 ramtest host-path Wi-Fi template (UNTESTED design)
+On the AX21 v5 ramtest-2 AP-only run (issue #10, 2026-12-12), ath11k was loaded by hand about 30 s after the NSS arm. `nss-irq-affinity` had already given up waiting for the copy engines, so every ath11k interrupt stayed on CPU0:
+- traffic window NET_RX: CPU0 +782,933 vs CPU1 +27,004
+- TASKLET on CPU0: +234,048
+
+Because Linux IRQ numbers follow probe order, `plans/dec12-ramtest-host-wifi.tmpl` names interrupts by GIC hwirq (`irqh HWIRQ CPULIST NAME`). `tools/ax23-steer-plan.sh TEMPLATE [/proc/interrupts]` resolves it into a normal plan. It prints nothing and exits 1 if:
+- a hwirq is missing, ambiguous or renamed
+- a hwirq names an `nss_*` interrupt
+
+Experiments:
+- C1: both radios' copy engines → CPU1 (the designed placement)
+- C2: QCN6122 DP_EXT groups → CPU1
+- C3: IPQ5018 data rings → CPU1
+- C4: wan RPS → CPU1
+
+Each runs three times with A* baselines in between. Do not run it during the ramtest-3 NSS OFF/ON comparison: that comparison needs one recorded, identical placement on both FITs. Tests: `tests/host/test_ax23_steer_plan.py`. The resolved template completes all 25 phases under the harness fixture and restores every value.

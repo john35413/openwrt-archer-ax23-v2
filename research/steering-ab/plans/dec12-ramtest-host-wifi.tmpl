@@ -1,0 +1,117 @@
+# ax23-steer-ab plan TEMPLATE: host-path Wi-Fi on the ramtest-2 manual bring-up.
+# UNTESTED DESIGN. Resolve on the router right before use:
+#   sh ax23-steer-plan.sh dec12-ramtest-host-wifi.tmpl > /tmp/host-wifi.plan
+#   sh ax23-steer-ab.sh run /tmp/host-wifi.plan ...
+# GIC hwirq numbers are from the AX21 v5 ramtest-2 AP-only run (issue #10,
+# 2026-12-12, pastebin Djqp6iyE): IPQ5018 radio c000000 (2.4 GHz) and
+# QCN6122 b00a040 (5 GHz). The resolver refuses any hwirq whose action name
+# differs, so a different device tree fails closed.
+#
+# Why: in that run ath11k was loaded by hand ~30 s after nss-dwmac-up had run
+# nss-irq-affinity, whose 5 s wait for the copy engines expired; every ath11k
+# interrupt stayed on CPU0. Over the traffic window CPU0 took NET_RX +782,933
+# and TASKLET +234,048, CPU1 NET_RX +27,004 (RPS from br-lan, ~78k IPIs).
+# On the installed v0.8 image (2026-12-06 snapshot) the copy engines were on
+# CPU1. One variable per experiment, A* baselines between, three repetitions
+# in different orders. Do NOT run during the ramtest-3 NSS OFF/ON comparison:
+# that comparison needs one recorded, identical placement on both FITs.
+#
+# C1  copy engines of both radios on CPU1: the placement nss-irq-affinity
+#     applies when ath11k is already loaded (removes the bring-up confound)
+# C2  QCN6122 DP_EXT_IRQ ring groups on CPU1 (5 GHz data NAPI)
+# C3  IPQ5018 data-ring interrupts on CPU1 (2.4 GHz data NAPI, TX completion)
+# C4  RPS on the wan user port to CPU1 (downlink host path; = v08 R1)
+
+phase A0.1
+phase C1.1
+irqh 325 1 ce1
+irqh 326 1 ce2
+irqh 327 1 ce3
+irqh 449 1 ce1
+irqh 450 1 ce2
+irqh 451 1 ce3
+phase A1.1
+phase C2.1
+irqh 453 1 DP_EXT_IRQ
+irqh 454 1 DP_EXT_IRQ
+irqh 455 1 DP_EXT_IRQ
+irqh 456 1 DP_EXT_IRQ
+irqh 457 1 DP_EXT_IRQ
+irqh 458 1 DP_EXT_IRQ
+irqh 459 1 DP_EXT_IRQ
+irqh 460 1 DP_EXT_IRQ
+phase A2.1
+phase C3.1
+irqh 370 1 wbm2host-tx-completions-ring1
+irqh 343 1 wbm2host-rx-release
+irqh 363 1 rxdma2host-destination-ring-mac1
+irqh 348 1 reo2host-destination-ring1
+irqh 347 1 reo2host-destination-ring2
+irqh 346 1 reo2host-destination-ring3
+irqh 345 1 reo2host-destination-ring4
+phase A3.1
+phase C4.1
+rps wan rx-0 2
+phase A4.1
+
+phase C3.2
+irqh 370 1 wbm2host-tx-completions-ring1
+irqh 343 1 wbm2host-rx-release
+irqh 363 1 rxdma2host-destination-ring-mac1
+irqh 348 1 reo2host-destination-ring1
+irqh 347 1 reo2host-destination-ring2
+irqh 346 1 reo2host-destination-ring3
+irqh 345 1 reo2host-destination-ring4
+phase A0.2
+phase C4.2
+rps wan rx-0 2
+phase A1.2
+phase C1.2
+irqh 325 1 ce1
+irqh 326 1 ce2
+irqh 327 1 ce3
+irqh 449 1 ce1
+irqh 450 1 ce2
+irqh 451 1 ce3
+phase A2.2
+phase C2.2
+irqh 453 1 DP_EXT_IRQ
+irqh 454 1 DP_EXT_IRQ
+irqh 455 1 DP_EXT_IRQ
+irqh 456 1 DP_EXT_IRQ
+irqh 457 1 DP_EXT_IRQ
+irqh 458 1 DP_EXT_IRQ
+irqh 459 1 DP_EXT_IRQ
+irqh 460 1 DP_EXT_IRQ
+phase A3.2
+
+phase C2.3
+irqh 453 1 DP_EXT_IRQ
+irqh 454 1 DP_EXT_IRQ
+irqh 455 1 DP_EXT_IRQ
+irqh 456 1 DP_EXT_IRQ
+irqh 457 1 DP_EXT_IRQ
+irqh 458 1 DP_EXT_IRQ
+irqh 459 1 DP_EXT_IRQ
+irqh 460 1 DP_EXT_IRQ
+phase A0.3
+phase C3.3
+irqh 370 1 wbm2host-tx-completions-ring1
+irqh 343 1 wbm2host-rx-release
+irqh 363 1 rxdma2host-destination-ring-mac1
+irqh 348 1 reo2host-destination-ring1
+irqh 347 1 reo2host-destination-ring2
+irqh 346 1 reo2host-destination-ring3
+irqh 345 1 reo2host-destination-ring4
+phase A1.3
+phase C4.3
+rps wan rx-0 2
+phase A2.3
+phase C1.3
+irqh 325 1 ce1
+irqh 326 1 ce2
+irqh 327 1 ce3
+irqh 449 1 ce1
+irqh 450 1 ce2
+irqh 451 1 ce3
+phase A3.3
