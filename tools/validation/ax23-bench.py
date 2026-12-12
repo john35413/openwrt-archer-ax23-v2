@@ -12,7 +12,7 @@ job (ax23-validate.sh E LABEL over UART/SSH); this tool prints where they belong
 No internet speed tests; endpoints must be controlled iperf3 servers.
 """
 import argparse
-import itertools
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -45,7 +45,8 @@ def plan(args):
     bad = [c for c in conds if c not in CONDITIONS]
     if bad:
         sys.exit(f"unknown condition(s): {bad}")
-    order = [(r, c) for r, c in itertools.product(range(1, args.reps + 1), conds)]
+    rng = random.Random(args.seed)
+    order = [(r, c) for r in range(1, args.reps + 1) for c in rng.sample(conds, len(conds))]
     return conds, order
 
 
@@ -55,6 +56,8 @@ def main():
     ap.add_argument("dir", nargs="?")
     ap.add_argument("--variant", default="UNSET", help="e.g. ramtest2-wifinss-off / ramtest3-wifinss-on")
     ap.add_argument("--conditions")
+    ap.add_argument("--family", choices=["4", "6"])
+    ap.add_argument("--seed", type=int, default=23, help="replayable within-block workload order")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--seconds", type=int, default=30)
     ap.add_argument("--server")
@@ -86,10 +89,13 @@ def main():
         label, extra, _ = CONDITIONS[c]
         if "+" in c or c == "lan-wan-bidir":
             print(f"SKIP {c}: multi-client condition; start one ax23-ab-client.py per client with --start-at-epoch")
+            rc |= 2
             continue
         cmd = [sys.executable, str(CLIENT), "--server", a.server, "--port", str(a.port), "--variant", a.variant,
                "--path", label, "--run", f"{c}-r{rep}", "--output", str(a.output), "--seconds", str(a.seconds)] + extra
         print("RUN", " ".join(cmd), flush=True)
+        if a.family:
+            cmd.extend(["--family", a.family])
         rc |= subprocess.call(cmd)
     return rc
 

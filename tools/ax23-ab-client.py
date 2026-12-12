@@ -18,12 +18,12 @@ RTT = re.compile(r"\btime[=<]([0-9.]+)\s*ms\b")
 def latency(text):
     in_order = [float(value) for value in RTT.findall(text)]
     samples = sorted(in_order)
-    if not samples:
-        return {"samples": 0, "p50_ms": None, "p95_ms": None,
-                "p99_ms": None, "max_ms": None, "loss_percent": None}
     sent = re.search(r"(\d+) packets transmitted, (\d+) received", text)
     loss = None if not sent or not int(sent[1]) else round(
         100 * (1 - int(sent[2]) / int(sent[1])), 2)
+    if not samples:
+        return {"samples": 0, "p50_ms": None, "p95_ms": None,
+                "p99_ms": None, "max_ms": None, "loss_percent": loss}
     percentile = lambda q: samples[min(len(samples) - 1, (len(samples) * q + 99) // 100 - 1)]
     return {"samples": len(samples), "p50_ms": percentile(50),
             "p95_ms": percentile(95), "p99_ms": percentile(99),
@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--streams", type=int, default=4)
+    parser.add_argument("--family", choices=["4", "6"], help="force the same IP family for ping and iperf3")
     parser.add_argument("--reverse", action="store_true", help="server sends to client")
     parser.add_argument("--udp-bps", help="optional UDP offered rate, e.g. 100M")
     parser.add_argument("--start-at-epoch", type=float,
@@ -57,6 +58,9 @@ def main():
     loaded_cmd = ["ping", "-n", "-D", "-i", "0.2", "-w", str(args.seconds + 2), ping_target]
     iperf_cmd = ["iperf3", "-c", args.server, "-p", str(args.port), "-J", "-t", str(args.seconds),
                  "-P", str(args.streams)]
+    if args.family:
+        for command in (idle_cmd, loaded_cmd, iperf_cmd):
+            command.insert(1, "-" + args.family)
     if args.reverse:
         iperf_cmd.append("-R")
     if args.udp_bps:
@@ -69,6 +73,8 @@ def main():
         parser.error("run on a Linux client with ping and iperf3 installed")
     args.output.mkdir(parents=True, exist_ok=True)
     stem = f"{args.variant}-{args.path}-{args.run}"
+    if args.family:
+        stem += "-ipv" + args.family
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", stem):
         parser.error("variant, path and run must contain only letters, digits, dot, underscore or dash")
     results = {}
@@ -103,7 +109,7 @@ def main():
         results["iperf_error"] = str(error) + ": " + throughput.stderr[-500:]
     results["parameters"] = {"variant": args.variant, "path": args.path,
                              "run": args.run, "seconds": args.seconds,
-                             "streams": args.streams, "port": args.port,
+                             "family": args.family, "streams": args.streams, "port": args.port,
                              "start_at_epoch": args.start_at_epoch, "reverse": args.reverse,
                              "udp_bps": args.udp_bps}
     (args.output / f"{stem}-summary.json").write_text(json.dumps(results, indent=2) + "\n")

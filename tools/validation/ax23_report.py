@@ -286,16 +286,19 @@ def cmd_bench(args):
     for f in sorted(Path(args[0]).glob("*-summary.json")):
         d = json.loads(f.read_text())
         p = d.get("parameters", {})
-        key = (p.get("variant"), p.get("path"), p.get("streams"), p.get("reverse"), p.get("udp_bps"))
+        key = (p.get("variant"), p.get("path"), p.get("streams"), p.get("reverse"), p.get("udp_bps"), p.get("family") or "auto")
         groups.setdefault(key, []).append(d)
-    print("| variant | path | streams | dir | udp | n | median Mbit/s | range | outliers | loaded p50 ms | loss % |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| variant | family | path | streams | dir | udp | n | median Mbit/s | range | outliers | loaded p50 ms | loss % |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    if not groups:
+        print("INSUFFICIENT (no run summaries)")
+        return 2
     rc = 0
     for key, runs in sorted(groups.items(), key=lambda kv: str(kv[0])):
         ok = [r for r in runs if r.get("iperf_exit") == 0 and not r.get("iperf_error")]
         v = sorted(r["receiver_goodput_mbps"] for r in ok)
         if len(v) < 3:
-            print(f"| {key[0]} | {key[1]} | {key[2]} | {'down' if key[3] else 'up'} | {key[4] or '-'} | {len(v)} | INSUFFICIENT (<3 valid runs) | | | | |")
+            print(f"| {key[0]} | {key[5]} | {key[1]} | {key[2]} | {'down' if key[3] else 'up'} | {key[4] or '-'} | {len(v)} | INSUFFICIENT (<3 valid runs) | | | | |")
             rc = 2
             continue
         med = statistics.median(v)
@@ -304,7 +307,7 @@ def cmd_bench(args):
         outl = [x for x in v if (len(v) >= 4 and (x < q[0] - 1.5 * iqr or x > q[2] + 1.5 * iqr)) or abs(x - med) > 0.2 * med]
         lat = [r["loaded_latency"]["p50_ms"] for r in ok if r.get("loaded_latency", {}).get("p50_ms") is not None]
         loss = [r["loaded_latency"]["loss_percent"] for r in ok if r.get("loaded_latency", {}).get("loss_percent") is not None]
-        print(f"| {key[0]} | {key[1]} | {key[2]} | {'down' if key[3] else 'up'} | {key[4] or '-'} | {len(v)} | {med:.1f} | "
+        print(f"| {key[0]} | {key[5]} | {key[1]} | {key[2]} | {'down' if key[3] else 'up'} | {key[4] or '-'} | {len(v)} | {med:.1f} | "
               f"{v[0]:.1f}-{v[-1]:.1f} | {', '.join(f'{x:.1f}' for x in outl) or 'none'} | "
               f"{statistics.median(lat) if lat else 'n/a'} | {max(loss) if loss else 'n/a'} |")
     return rc
