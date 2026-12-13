@@ -167,10 +167,15 @@ No fix is proposed: the probe-and-cache is upstream behaviour, and `option force
 - `fdt-1` is byte-identical (sha256 `10901614…`), with the RAM-test marker and 16/16 MTD read-only.
 - Same kernel banner.
 - The initramfs differs in exactly 4 entries: `zz-stage4a-manual` removed; `zz-ramtest3-on-arm`, `etc/nss` and `etc/nss/wifi-stage4a-gates` added. This matches `rootfs-off-vs-on.diff`.
-- The tool still says **NOT EQUIVALENT**: 38 bytes of the decompressed Image differ before the embedded initramfs.
-  - 20 of them are the GNU build-ID note.
-  - The other 18 sit in four small clusters at Image offsets 0xb07b1c–0xb07b29, 0xc32d9d–0xc32d9e, 0xc48fb1–0xc48fb6 and 0xc49021–0xc4902a. One plausible cause is address references shifted by the different-sized embedded initramfs (**HYPOTHESIS**: not mapped against the release `vmlinux` or link map).
-- **Open:** a byte-identical kernel cannot be claimed until those offsets are mapped.
+- Strict mode still says **NOT EQUIVALENT**: 38 bytes of the decompressed Image differ before the embedded initramfs, and a few bytes after it.
+- **Resolved (2026-12-13, OFFLINE, independently checked).** Sply mapped the 18 non-build-ID bytes against the ramtest-3 `vmlinux`/`System.map` ([comment 7662534072](https://github.com/Sply-Dev/openwrt-archer-ax23-v2/issues/10#issuecomment-7662534072)). The mapping was re-derived here from the two public FITs alone, without his `vmlinux`:
+  - The embedded zstd payload is 8,199,390 bytes on OFF and 8,199,626 on ON (+236). `__initramfs_size` holds exactly those values at `align8(__irf_end)`: Image+0x1472160 (OFF) and +0x1472248 (ON), a 232-byte shift. Only zero padding lies between payload and size field.
+  - Image+0xc32d9c is `ldr x1` whose ADRP pair targets the size field on each Image (OFF …2160, ON …2248). Image+0xc48fb0/+0xc48fb4 and +0xc49020/+0xc49028 are `add` instructions whose targets are the start/stop of the two runtime tables linked after it (OFF …2168/…217c/…2180/…2194, ON …2250/…2264/…2268/…227c). Every target moves by exactly +232. This matches Sply's `do_populate_rootfs+0x18` and `vfs_caches_init_early` sites.
+  - The four u32 words at Image+0xb07b1c–0xb07b2b are kallsyms offsets. With a base of `_text`+0x10000 they point to the same four table symbols and move by +232. The neighbouring entries (…c62414 and `.data` at …4f0000) are unchanged.
+  - The 20 remaining bytes are the descriptor of the NT_GNU_BUILD_ID note at Image+0xc26e00.
+  - After the initramfs, the only differences are the moved 56-byte block (size value plus s32 self-relative table entries, each exactly 232 lower on ON). Everything from Image+0x1473160 (`.data` onward) to the end of the Image is byte-identical.
+  - **Conclusion:** the OFF and ON kernels carry the same code and data. The differences are fully accounted for by the build ID and the initramfs-size relocation. Combined with the identical DTB and FIT properties, the only functional difference between the two artifacts is the four rootfs entries.
+- **Comparator change (local, not published):** the published comparator compared only the Image *before* the initramfs, so a difference in `.data` or later would have passed unnoticed. On the consolidated local branch it now also compares the tail. `--allow-kernel-relocation` (opt-in, strict default unchanged) accepts only bytes it can decode as above. On this pair it reports build ID 20 B, code 10 B, kallsyms 8 B and moved block 43 B, so 38 + 0 unexplained → `EQUIVALENT except the allowed overlay`. One changed instruction or one changed `.data` byte still fails (synthetic tests). Reproduce with `compare_ramtest_fits.py OFF.itb ON.itb --allow 'etc/uci-defaults/*' --allow etc/nss --allow etc/nss/wifi-stage4a-gates --allow-kernel-relocation`.
 
 ## 5. Steering experiments stay out of R1
 
