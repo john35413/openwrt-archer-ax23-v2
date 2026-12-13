@@ -8,6 +8,8 @@ Subcommands (all read files only, never contact a router):
   memtrace CSV [TOL]    classify an idle/burst/idle series from `ax23-memtrace.sh sample`
   memdelta LOG          meminfo deltas between dumps of a console log, unclassified remainder
   r1compare OFF ON      ramtest-3 R1 OFF/ON evidence dirs: throughput, latency, memory, CPU, stability
+  r1analyze OFF ON      R1 OFF/ON console logs or dirs: acceleration, iperf3 throughput, CPU/IRQ, memory,
+                        NSS buffers, DHCP, stability; outcome SUCCESS/PARTIAL/FAILED/INCONCLUSIVE
   bench DIR             median/range/outliers of ax23-ab-client.py summaries
   offload BEFORE AFTER  counter deltas between two `ax23-validate.sh E` snapshots
   report DIR            Markdown report over every *.txt/*.csv/*.log in DIR
@@ -608,6 +610,439 @@ def cmd_r1compare(args):
     return 0 if not gaps else 2
 
 
+# ------------------------------------------------------------------ r1analyze
+# Decision thresholds for reading results. They are analysis criteria, not
+# firmware parameters; the runbook's own gates (M1/M2, stop rules) are kept.
+R1_M2_FLOOR_KB = 16384          # ramtest M2 gate: MemAvailable after both radios
+R1_IMPROVE_PCT = 10.0           # ON median must beat OFF by this and the ranges must not overlap
+R1_REGRESS_PCT = -5.0           # runbook: reject a repeatable goodput regression above 5 %
+R1_RECOVERY_TOL_KB = 1024.0     # idle-to-idle MemAvailable step treated as flat
+PROMPT = re.compile(r"^root@[^:#\s]*(?::[^#]*)?#\s?(.*)$")
+IRQ_LINE = re.compile(r"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(.*\S)\s*$")
+IRQ_NAME = re.compile(r"^(ce\d+|nss_\w+|reo2host\S*|wbm2host\S*|rxdma2host\S*|tcl\S*|ppdu\S*|edma\S*)$")
+AFF_LINE = re.compile(r"^/proc/irq/(\d+)/smp_affinity_list:\s*(\S+)\s*$")
+IPERF_SUM = re.compile(r"^\[\s*(SUM|\d+)\]\s+[\d.]+-\s*[\d.]+\s+sec\s+[\d.]+\s+\w?Bytes\s+([\d.]+)\s+([KMG]?)bits/sec\b.*\breceiver\b")
+CRITICAL = {
+    "kernel oops/BUG/panic": re.compile(r"Internal error: Oops|\bBUG: |Kernel panic|Unable to handle kernel"),
+    "kernel WARNING": re.compile(r"\bWARNING: CPU: \d"),
+    "soft lockup/RCU stall/hung task": re.compile(r"soft lockup|rcu_\w+ (self-)?detected stall|blocked for more than \d+ seconds"),
+    "radio firmware crash/recovery": re.compile(r"firmware crashed|start recovery|recovery started|wdog bite|watchdog bite|q6v5.*fatal", re.I),
+    "OOM/page allocation failure": re.compile(r"Out of memory|oom-kill|page allocation failure", re.I),
+    "unexpected reboot (second kernel boot in one log)": None,
+}
+
+
+def _texts(path):
+    p = Path(path)
+    files = sorted(f for f in (p.rglob("*") if p.is_dir() else [p]) if f.is_file() and f.suffix in (".txt", ".log", ".csv", ".json"))
+    return [(f, f.read_text(errors="replace")) for f in files]
+
+
+def _blocks(text, header_prefix):
+    """CSV blocks (header + rows) found anywhere in a file, e.g. cat'ed on the console."""
+    lines, out = text.splitlines(), []
+    for i, l in enumerate(lines):
+        l = l.rstrip("\r")
+        if l.startswith(header_prefix):
+            hdr = l.split(",")
+            rows = []
+            for r in lines[i + 1:]:
+                r = r.rstrip("\r")
+                if r and r[0].isdigit() and len(r.split(",")) == len(hdr):
+                    rows.append(dict(zip(hdr, r.split(","))))
+                elif r.startswith(("STOP:", "#", "WATCH:")):
+                    continue
+                elif rows:
+                    break
+            out.append({"header": hdr, "rows": rows, "text": "\n".join([l] + [",".join(x.values()) for x in rows]),
+                        "stops": [s for s in lines[i + 1:i + 2 + len(rows) + 3] if s.startswith("STOP:")]})
+    return out
+
+
+def _e_blocks(text):
+    """`ax23-validate.sh E` captures keyed by their label (one file each or cat'ed in a console log)."""
+    out, cur = {}, None
+    for line in text.splitlines():
+        line = line.rstrip("\r")
+        if line == "### evidence identity":
+            cur = []
+        if cur is not None:
+            cur.append(line)
+            m = re.match(r"^label=(\S+)$", line)
+            if m:
+                out[m.group(1)] = cur
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
+def _num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _label(context):
+    c = context.lower()
+    band = "5g" if re.search(r"\b5\s*g(hz)?\b|\b5g\b|ch(annel)?\s*36", c) else "2.4g" if re.search(r"2\.4\s*g|\b2g\b|ch(annel)?\s*1\b", c) else None
+    d = "down" if re.search(r"\bdown(load)?\b|-r\b|reverse", c) else "up" if re.search(r"\bup(load)?\b", c) else None
+    return f"{band or 'band?'} {d or 'dir?'}"
+
+
+def _iperf(texts):
+    runs = {}
+    for f, t in texts:
+        if f.suffix == ".json" and '"sum_received"' in t:
+            try:
+                d = json.loads(t)
+                bps = d["end"]["sum_received"]["bits_per_second"]
+                rev = d.get("start", {}).get("test_start", {}).get("reverse")
+                key = _label(f.stem + (" down" if rev else " up"))
+                runs.setdefault(key, []).append(bps / 1e6)
+            except (ValueError, KeyError, TypeError):
+                pass
+            continue
+        lines = t.splitlines()
+        marker = f.stem
+        pending = {}
+        for i, line in enumerate(lines):
+            line = line.rstrip("\r")
+            if re.search(r"(?i)\b(5\s*g|2\.4\s*g|2g|band|iperf3? |download|upload|reverse)\b", line) and not IPERF_SUM.match(line):
+                marker = line
+            m = IPERF_SUM.match(line)
+            if m:
+                v = float(m.group(2)) * {"": 1e-6, "K": 1e-3, "M": 1, "G": 1e3}[m.group(3)]
+                key = _label(f.stem + " " + marker)
+                # a [SUM] line supersedes the per-stream receiver lines of the same run
+                if m.group(1) == "SUM":
+                    pending = {}
+                    runs.setdefault(key, []).append(v)
+                else:
+                    pending.setdefault(key, []).append(v)
+                    nxt = next((l for l in lines[i + 1:i + 4] if IPERF_SUM.match(l.rstrip("\r"))), None)
+                    if not nxt:
+                        for k, vs in pending.items():
+                            runs.setdefault(k, []).append(sum(vs))
+                        pending = {}
+        for k, vs in pending.items():
+            runs.setdefault(k, []).append(sum(vs))
+    return runs
+
+
+def _irqs(texts):
+    """Last interrupt snapshot per IRQ, per-CPU delta between first and last, and affinities."""
+    snaps, aff = {}, {}
+    for _, t in texts:
+        for line in t.splitlines():
+            line = line.rstrip("\r")
+            m = IRQ_LINE.match(line)
+            if m and IRQ_NAME.match(m.group(4).split()[-1]):
+                name = m.group(4).split()[-1]
+                snaps.setdefault((int(m.group(1)), name), []).append((int(m.group(2)), int(m.group(3))))
+            a = AFF_LINE.match(line)
+            if a:
+                aff[int(a.group(1))] = a.group(2)
+    out = {}
+    for (irq, name), s in snaps.items():
+        d0, d1 = s[-1][0] - s[0][0], s[-1][1] - s[0][1]
+        delta = len(s) > 1 and d0 + d1 > 0
+        if not delta:
+            d0, d1 = s[-1]
+        if d0 + d1 == 0:
+            continue
+        out[name] = {"irq": irq, "cpu0": d0, "cpu1": d1, "delta": delta, "affinity": aff.get(irq),
+                     "main_cpu": None if d0 + d1 == 0 else (0 if d0 >= d1 else 1)}
+    return out
+
+
+def _kvs(texts, key_rx):
+    vals = []
+    for _, t in texts:
+        vals += re.findall(key_rx, t, re.M)
+    return vals
+
+
+def _cmd_values(texts, cmd_rx):
+    """First output line after each prompt whose command matches cmd_rx."""
+    vals = []
+    for _, t in texts:
+        lines = t.splitlines()
+        for i, line in enumerate(lines):
+            m = PROMPT.match(line.rstrip("\r"))
+            if m and re.search(cmd_rx, m.group(1)) and i + 1 < len(lines):
+                vals.append(lines[i + 1].strip())
+    return vals
+
+
+def _critical(texts):
+    out = {}
+    for k, rx in CRITICAL.items():
+        seen = set()
+        for _, t in texts:
+            if rx is None:
+                if len(re.findall(r"Booting Linux on physical CPU 0x0", t)) > 1:
+                    seen.add(t[:64])
+                continue
+            for line in t.splitlines():
+                if rx.search(line):
+                    seen.add(re.sub(r"^.*?\]\s*", "", line.strip())[:160] + line[:16])  # dmesg dumps repeat: count once
+        out[k] = len(seen)
+    for kv in ("fw_recovery_events", "alloc_failures"):
+        v = [int(x) for x in _kvs(texts, rf"^{kv}=(\d+)$")]
+        out[f"{kv} (stage E counter, max)"] = max(v) if v else 0
+    return out
+
+
+def _side(path):
+    texts = _texts(path)
+    s = {"files": len(texts), "texts": texts}
+    s["memtrace"] = [b for _, t in texts for b in _blocks(t, "uptime_s,phase,")]
+    s["dhcp"] = [b for _, t in texts for b in _blocks(t, "uptime_s,dnsmasq_pid,")]
+    s["dhcp_snap"] = _kvs(texts, r"^signals=(.*)$")
+    s["e"] = {}
+    for _, t in texts:
+        s["e"].update(_e_blocks(t))
+    s["iperf"] = _iperf(texts)
+    s["irq"] = _irqs(texts)
+    s["crit"] = _critical(texts)
+    s["nss_offload"] = sorted(set(_kvs(texts, r"^ath11k\.nss_offload=(\S+)$") + _cmd_values(texts, r"parameters/nss_offload\b")))
+    s["debug_mask"] = _kvs(texts, r"^ath11k\.debug_mask=(\S+)$") + _cmd_values(texts, r"cat \S*parameters/debug_mask\b")
+    s["pcp"] = sorted(set(_kvs(texts, r"^vm\.percpu_pagelist_high_fraction\s*=\s*(\d+)")))
+    s["nbuf_lines"] = [int(x) for x in _kvs(texts, r"nbuf_alloc_errors\s*[=:]\s*(\d+)")]
+    s["verify"] = [l for v in _cmd_values(texts, r"^nss-wifi-experiment verify") for l in [v]]
+    return s
+
+
+def _mem(side):
+    rows = [r for b in side["memtrace"] for r in b["rows"]]
+    if not rows:
+        return None
+    av = [_num(r.get("MemAvailable")) for r in rows if _num(r.get("MemAvailable")) is not None]
+    nb = [_num(r.get("nss_nbuf_alloc_errors")) for r in rows if _num(r.get("nss_nbuf_alloc_errors")) is not None]
+    pool = [_num(r.get("nss_pool_kB")) for r in rows if _num(r.get("nss_pool_kB")) is not None]
+    out = {"samples": len(rows), "idle0_avail": None, "min_avail": min(av) if av else None,
+           "last_avail": av[-1] if av else None, "nbuf_delta": (nb[-1] - nb[0]) if len(nb) >= 2 else None,
+           "nbuf_last": nb[-1] if nb else None, "pool_max_kB": max(pool) if pool else None,
+           "stops": [s for b in side["memtrace"] for s in b["stops"]]}
+    idle0 = [_num(r["MemAvailable"]) for r in rows if r.get("phase") == "idle0" and _num(r.get("MemAvailable")) is not None]
+    out["idle0_avail"] = statistics.median(idle0) if idle0 else None
+    out.update({k: v for k, v in (_mem_summary([b["text"] for b in side["memtrace"]]) or {}).items()
+                if k in ("cpu0_busy_pct", "cpu1_busy_pct", "net_rx_cpu0_share")})
+    import contextlib
+    import io
+    import tempfile
+    buf = io.StringIO()
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "m.csv"
+        f.write_text("\n".join(b["text"] for b in side["memtrace"][-1:]) + "\n")
+        with contextlib.redirect_stdout(buf):
+            cmd_memtrace([str(f), str(R1_RECOVERY_TOL_KB)])
+    v = [l for l in buf.getvalue().splitlines() if l.startswith("VERDICT:")]
+    out["recovery"] = v[-1][9:] if v else "UNKNOWN"
+    return out
+
+
+def _accel(side):
+    pairs = []
+    for lab, before in sorted(side["e"].items()):
+        if not lab.endswith("before"):
+            continue
+        after = side["e"].get(lab[:-len("before")] + "after")
+        if after is None:
+            continue
+        v, why, d = offload_verdict(before, after)
+        wifili = sum(x for k, x in d.items() if k.startswith("wifili.") and re.search(r"(rx|tx)_(pkts|packets)$", k))
+        pairs.append({"label": lab[:-len("-before")], "verdict": v, "wifili_pkts": wifili})
+    return pairs
+
+
+def _tput(off, on):
+    rows = []
+    for key in sorted(set(off["iperf"]) | set(on["iperf"])):
+        a, b = sorted(off["iperf"].get(key, [])), sorted(on["iperf"].get(key, []))
+        if len(a) < 3 or len(b) < 3:
+            rows.append((key, a, b, None, "INSUFFICIENT (<3 runs per side)"))
+            continue
+        ma, mb = statistics.median(a), statistics.median(b)
+        ch = 100.0 * (mb - ma) / ma if ma else None
+        if ch is not None and ch >= R1_IMPROVE_PCT and b[0] > a[-1]:
+            v = "IMPROVED"
+        elif ch is not None and ch <= R1_REGRESS_PCT and b[-1] < a[0]:
+            v = "REGRESSED"
+        else:
+            v = "NO CLEAR CHANGE"
+        rows.append((key, a, b, ch, v))
+    return rows
+
+
+def cmd_r1analyze(args):
+    """Analyse incoming ramtest-3 R1 OFF/ON logs; classify the outcome for the follow-up strategy."""
+    off, on = _side(args[0]), _side(args[1])
+    if not off["files"] or not on["files"]:
+        print("UNKNOWN: an evidence path is empty")
+        return 2
+    fmt = lambda x, u="": "n/a" if x is None else (f"{x:.1f}{u}" if isinstance(x, float) else f"{x}{u}")
+    fails, gaps, caveats, notes = [], [], [], []
+    out = ["# ramtest-3 R1 OFF/ON analysis (offline, from captured logs)", "",
+           f"OFF: `{args[0]}` ({off['files']} files) | ON: `{args[1]}` ({on['files']} files)",
+           "Evidence classes: every value below is copied from a capture (HW). Verdict words are analysis "
+           "criteria from AX23-R1-OUTCOME-STRATEGIES.md, not new firmware gates.", ""]
+
+    # 0. comparability
+    out += ["## 0. Conditions and comparability", "", "| item | OFF | ON |", "|---|---|---|",
+            f"| ath11k nss_offload | {', '.join(off['nss_offload']) or 'n/a'} | {', '.join(on['nss_offload']) or 'n/a'} |",
+            f"| debug_mask (last read) | {(off['debug_mask'] or ['n/a'])[-1]} | {(on['debug_mask'] or ['n/a'])[-1]} |",
+            f"| vm.percpu_pagelist_high_fraction | {', '.join(off['pcp']) or 'n/a'} | {', '.join(on['pcp']) or 'n/a'} |"]
+    if "1" not in on["nss_offload"]:
+        gaps.append("ON boot does not show ath11k nss_offload=1")
+    if "1" in off["nss_offload"]:
+        fails.append("OFF boot shows nss_offload=1: the control is contaminated")
+    dm = [(s["debug_mask"] or [None])[-1] for s in (off, on)]
+    if None not in dm and dm[0] != dm[1]:
+        caveats.append(f"debug_mask differs at the last read ({dm[0]} vs {dm[1]}); confirm it was reset before traffic")
+    if off["pcp"] and on["pcp"] and off["pcp"] != on["pcp"]:
+        notes.append("percpu_pagelist_high_fraction differs (expected: ON sets 100, OFF keeps its default); "
+                     "pcp_pages in the memory series accounts for it")
+
+    # 3. CPU and IRQ
+    out += ["", "## 3. CPU and IRQ distribution", "",
+            "| IRQ | OFF affinity | OFF cpu0/cpu1 | ON affinity | ON cpu0/cpu1 |", "|---|---|---|---|---|"]
+    for name in sorted(set(off["irq"]) | set(on["irq"]), key=lambda n: (not n.startswith("ce"), n)):
+        a, b = off["irq"].get(name), on["irq"].get(name)
+        c = lambda x: "n/a" if not x else f"{x['cpu0']}/{x['cpu1']}" + (" (delta)" if x["delta"] else " (total)")
+        out.append(f"| {name} | {(a or {}).get('affinity') or 'n/a'} | {c(a)} | {(b or {}).get('affinity') or 'n/a'} | {c(b)} |")
+    ce = [n for n in set(off["irq"]) & set(on["irq"]) if re.fullmatch(r"ce\d+", n)]
+    moved = [n for n in ce if off["irq"][n]["main_cpu"] is not None and on["irq"][n]["main_cpu"] is not None
+             and off["irq"][n]["main_cpu"] != on["irq"][n]["main_cpu"]]
+    if not ce:
+        gaps.append("no copy-engine (ce*) interrupt lines captured on both boots")
+    elif moved:
+        caveats.append("copy-engine interrupts are served on different CPUs OFF vs ON (" + ", ".join(sorted(moved)) +
+                       "): throughput and NET_RX differences are not attributable to NSS ownership alone")
+    mo, mn = _mem(off), _mem(on)
+    out += ["", "| burst-phase metric | OFF | ON |", "|---|---|---|"]
+    for k, label in (("cpu0_busy_pct", "CPU0 busy %"), ("cpu1_busy_pct", "CPU1 busy %"), ("net_rx_cpu0_share", "NET_RX share on CPU0 %")):
+        out.append(f"| {label} | {fmt((mo or {}).get(k))} | {fmt((mn or {}).get(k))} |")
+
+    # 1. acceleration
+    po, pn = _accel(off), _accel(on)
+    out += ["", "## 1. Wi-Fi NSS acceleration (paired stage-E counters)", ""]
+    for nm, pp in (("OFF", po), ("ON", pn)):
+        out.append(f"- {nm}: " + ("; ".join(f"{p['label']}: {p['verdict']} (wifili packets {p['wifili_pkts']:+d})" for p in pp)
+                                 or "no before/after pairs"))
+    on_act = [p for p in pn if p["verdict"] == "WIFILI-ACTIVITY"]
+    off_act = [p for p in po if p["verdict"] == "WIFILI-ACTIVITY"]
+    if not pn:
+        accel = "NOT EVALUATED (no ON before/after pairs)"
+        gaps.append("no ON stage-E before/after pairs")
+    elif not on_act:
+        accel = "NO WIFILI ACTIVITY on ON"
+    else:
+        accel = f"COUNTER-LEVEL ACTIVITY on ON ({len(on_act)}/{len(pn)} pairs)"
+    if off_act:
+        fails.append("OFF shows wifili packet activity: the control path is not host-only")
+    out += [f"- verdict: **{accel}**. Counter activity is consistent with Wi-Fi NSS ownership but does not prove it "
+            "per flow; the per-flow ECM rule and byte deltas remain the proof (AX23-WIFI-NSS-AB-RUNBOOK.md)."]
+    if on["verify"]:
+        out.append("- `nss-wifi-experiment verify` (first line): " + on["verify"][-1][:160])
+
+    # 2. throughput
+    tp = _tput(off, on)
+    out += ["", "## 2. Throughput (iperf3 receiver goodput, Mbit/s)", "",
+            "| condition | OFF n | OFF median (range) | ON n | ON median (range) | change | verdict |", "|---|---|---|---|---|---|---|"]
+    for key, a, b, ch, v in tp:
+        r = lambda x: "n/a" if not x else f"{statistics.median(x):.1f} ({x[0]:.1f}-{x[-1]:.1f})"
+        out.append(f"| {key} | {len(a)} | {r(a)} | {len(b)} | {r(b)} | {fmt(ch, ' %')} | {v} |")
+    if not tp:
+        out.append("| (no iperf3 receiver summaries) | | | | | | INSUFFICIENT |")
+        gaps.append("no iperf3 results")
+    if any(v.startswith("INSUFFICIENT") for *_, v in tp):
+        gaps.append("fewer than 3 iperf3 runs for a condition on a side")
+    if any(v == "REGRESSED" for *_, v in tp):
+        fails.append("ON throughput regressed beyond the 5 % runbook limit with non-overlapping ranges")
+    if any("?" in k for k, *_ in tp):
+        caveats.append("some iperf3 results could not be labelled by band/direction (name files like on-5g-down-r1.txt)")
+
+    # 4/5. memory and NSS buffers
+    out += ["", "## 4. Memory consumption and recovery (ax23-memtrace.sh)", "", "| metric | OFF | ON |", "|---|---|---|"]
+    for k, label, u in (("samples", "samples", ""), ("idle0_avail", "idle0 MemAvailable", " kB"), ("min_avail", "minimum MemAvailable", " kB"),
+                        ("last_avail", "last MemAvailable", " kB"), ("pool_max_kB", "max NSS empty-buffer pool", " kB"),
+                        ("recovery", "recovery verdict", "")):
+        out.append(f"| {label} | {fmt((mo or {}).get(k), u)} | {fmt((mn or {}).get(k), u)} |")
+    for nm, m in (("OFF", mo), ("ON", mn)):
+        if not m:
+            gaps.append(f"no memtrace series on {nm}")
+            continue
+        if m["stops"]:
+            fails.append(f"{nm} memtrace stop condition: {m['stops'][-1]}")
+        if m["min_avail"] is not None and m["min_avail"] < R1_M2_FLOOR_KB:
+            fails.append(f"{nm} MemAvailable fell to {m['min_avail']:.0f} kB, below the 16 MiB M2 floor")
+        if str(m.get("recovery", "")).startswith("LEAK-SUSPECT"):
+            fails.append(f"{nm} memory keeps falling after every burst ({m['recovery']})")
+    out += ["", "## 5. NSS buffer allocation failures", "", "| metric | OFF | ON |", "|---|---|---|",
+            f"| nbuf_alloc_errors change over the series | {fmt((mo or {}).get('nbuf_delta'))} | {fmt((mn or {}).get('nbuf_delta'))} |",
+            f"| nbuf_alloc_errors max in stats dumps | {max(off['nbuf_lines'], default='n/a')} | {max(on['nbuf_lines'], default='n/a')} |"]
+    for nm, m, s in (("OFF", mo, off), ("ON", mn, on)):
+        if (m and (m.get("nbuf_delta") or 0) > 0) or (len(s["nbuf_lines"]) >= 2 and s["nbuf_lines"][-1] > s["nbuf_lines"][0]):
+            fails.append(f"{nm} nbuf_alloc_errors increased (stop condition on ON)")
+
+    # 6. DHCP
+    out += ["", "## 6. DHCP reliability (ax23-dhcp-diag.sh)", ""]
+    for nm, s in (("OFF", off), ("ON", on)):
+        rows = [r for b in s["dhcp"] for r in b["rows"]]
+        sig = sorted({x for r in rows for x in r.get("signals", "none").split() if x != "none"} |
+                     {x for v in s["dhcp_snap"] for x in v.split() if x != "none"})
+        disc = [_num(r.get("log_discover")) for r in rows]
+        offer = [_num(r.get("log_offer")) for r in rows]
+        unanswered = (disc[-1] or 0) - (offer[-1] or 0) if rows and None not in (disc[-1], offer[-1]) else None
+        state = "NOT CAPTURED" if not rows and not s["dhcp_snap"] else ("FAILURE SIGNALS: " + " ".join(sig) if sig else "no failure signal")
+        out.append(f"- {nm}: {len(rows)} watch samples, {len(s['dhcp_snap'])} snapshots; {state}; "
+                   f"DISCOVER without OFFER in log: {fmt(unanswered)}")
+        if sig:
+            caveats.append(f"DHCP failure signal on {nm} ({' '.join(sig)}): map to the hypothesis table "
+                           "(AX23-DEC12-RELIABILITY.md section 1) before any fix")
+        if not rows and not s["dhcp_snap"]:
+            notes.append(f"DHCP watcher output not captured on {nm}")
+
+    # 7. stability
+    out += ["", "## 7. Kernel and radio stability (unique lines; dmesg dumps repeat in UART logs)", "",
+            "| class | OFF | ON |", "|---|---|---|"]
+    for k in off["crit"]:
+        out.append(f"| {k} | {off['crit'][k]} | {on['crit'][k]} |")
+    hard = ("kernel oops/BUG/panic", "soft lockup/RCU stall/hung task", "radio firmware crash/recovery",
+            "OOM/page allocation failure", "unexpected reboot (second kernel boot in one log)",
+            "fw_recovery_events (stage E counter, max)", "alloc_failures (stage E counter, max)")
+    for k in hard:
+        if on["crit"][k] > 0:
+            fails.append(f"ON: {k} ({on['crit'][k]})")
+        if off["crit"][k] > 0:
+            caveats.append(f"OFF also shows {k} ({off['crit'][k]}): not attributable to Wi-Fi NSS")
+    if on["crit"]["kernel WARNING"] > off["crit"]["kernel WARNING"]:
+        caveats.append("ON has more kernel WARNING splats than OFF: read them before crediting stability")
+
+    # outcome
+    improved = [k for k, *_, v in tp if v == "IMPROVED"]
+    bands = {k.split()[0] for k, *_ in tp if not k.startswith("band?")}
+    if fails:
+        outcome = "FAILED"
+    elif gaps:
+        outcome = "INCONCLUSIVE"
+    elif any(c.startswith("copy-engine") for c in caveats):
+        outcome = "INCONCLUSIVE"
+    elif on_act and bands and all(any(k.startswith(b) for k in improved) for b in bands) and \
+            not str((mn or {}).get("recovery", "")).startswith(("MIXED", "UNKNOWN", "INSUFFICIENT")):
+        outcome = "SUCCESS"
+    else:
+        outcome = "PARTIAL"
+    out += ["", "## Outcome", "", f"**{outcome}** (strategy: AX23-R1-OUTCOME-STRATEGIES.md, section {outcome})", ""]
+    for title, items in (("Stop/failure conditions", fails), ("Missing evidence", gaps), ("Comparability caveats", caveats),
+                         ("Notes", notes)):
+        if items:
+            out.append(f"{title}:")
+            out += [f"- {x}" for x in items]
+    print(redact("\n".join(out)))
+    return {"SUCCESS": 0, "PARTIAL": 0, "FAILED": 1}.get(outcome, 2)
+
+
 # ------------------------------------------------------------------ report
 def cmd_report(args):
     root = Path(args[0])
@@ -647,7 +1082,7 @@ def cmd_report(args):
 
 
 def main(argv):
-    cmds = {"uart": (cmd_uart, 1), "qmi": (cmd_qmi, 2), "memory": (cmd_memory, 1), "memtrace": (cmd_memtrace, 1), "memdelta": (cmd_memdelta, 1), "r1compare": (cmd_r1compare, 2), "bench": (cmd_bench, 1),
+    cmds = {"uart": (cmd_uart, 1), "qmi": (cmd_qmi, 2), "memory": (cmd_memory, 1), "memtrace": (cmd_memtrace, 1), "memdelta": (cmd_memdelta, 1), "r1compare": (cmd_r1compare, 2), "r1analyze": (cmd_r1analyze, 2), "bench": (cmd_bench, 1),
             "offload": (cmd_offload, 2), "report": (cmd_report, 1),
             "redact": (lambda a: print(redact(Path(a[0]).read_text(errors="replace")), end="") or 0, 1)}
     if len(argv) >= 2 and argv[1] == "memtrace" and len(argv) == 4:
