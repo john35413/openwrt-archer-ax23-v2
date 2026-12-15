@@ -1,0 +1,124 @@
+From: AX23 v2 Wi-Fi NSS research line
+Subject: [PATCH] ath11k: nss: EXPERIMENT - 8192 QCN6122 TX descriptors in the 256M profile
+
+EXPERIMENTAL, HARDWARE UNVERIFIED. Default behaviour is unchanged.
+
+The 256 MiB NSS profile (999-991/999-992) caps every radio at 4096 NSS
+TX descriptors, 4096 extension descriptors and 4096 TX completion ring
+entries. REfgZqHG shows the QCN6122 pool exhausting under a 5 GHz
+download: wifili[0]_tx_desc_alloc_fail 182283 -> 736703 with
+tx_desc_in_use 1833 and every TCL/HW counter at 0.
+
+New read-only module parameter ath11k.nss_tx_desc_qcn6122 (default
+4096). Set to 8192, the QCN6122 alone gets what the non-256M profile
+gives every radio: 8192 descriptors, 8192 extension descriptors, a
+RADIO_BUF_CFG limit of 8192 and an 8192-entry TX completion ring (the
+256M profile's own tx_comp_ring_size). The IPQ5018 keeps 4096; TCL data
+rings stay 512; any other value means 4096.
+
+Cost on the QCN6122 when enabled: +4096 x (80 + 160) B = 960 KiB of
+coherent descriptor memory, +4096 x 32 B = 128 KiB of completion ring,
+1088 KiB in all, taken at ath11k probe.
+
+Do not merge into a default image before a same-unit A/B on hardware.
+---
+diff --git a/drivers/net/wireless/ath/ath11k/ce.c b/drivers/net/wireless/ath/ath11k/ce.c
+--- a/drivers/net/wireless/ath/ath11k/ce.c
++++ b/drivers/net/wireless/ath/ath11k/ce.c
+@@ -741,9 +741,9 @@
+ 		pipe->status_ring = ring;
+ 		if (ce5_256m)
+ 			ath11k_info(ab, "NSS 256 MiB: active host_tx=0 tx_desc=%u tx_comp=%u CE5=%u/%u buf=%u RX=private\n",
+-				    ATH11K_NSS_256M_TX_DESC_LIMIT,
++				    ath11k_nss_256m_tx_desc(ab),
+ 				    min_t(u32, DP_TX_COMP_RING_SIZE(ab),
+-					  ATH11K_NSS_256M_TX_DESC_LIMIT),
++					  ath11k_nss_256m_tx_desc(ab)),
+ 				    pipe->dest_ring->nentries,
+ 				    pipe->status_ring->nentries, pipe->buf_sz);
+ 	}
+diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -48,6 +48,11 @@
+ 
+ static unsigned int ath11k_mem_profile_param;
+ module_param_named(mem_profile, ath11k_mem_profile_param, uint, 0644);
++
++unsigned int ath11k_nss_tx_desc_qcn6122 = 4096;
++module_param_named(nss_tx_desc_qcn6122, ath11k_nss_tx_desc_qcn6122, uint, 0444);
++MODULE_PARM_DESC(nss_tx_desc_qcn6122,
++		 "experimental: QCN6122 TX descriptors in the 256M NSS profile, 4096 (default) or 8192");
+ MODULE_PARM_DESC(mem_profile,
+ 		 "host memory profile: 0 from the RAM size (default: 256M below 384 MB, 512M below 768 MB, else 1G), 1 1G, 2 512M, 3 256M");
+ 
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -1474,6 +1474,21 @@
+ 		ab->hw_rev == ATH11K_HW_QCN6122_HW10);
+ }
+ 
++extern unsigned int ath11k_nss_tx_desc_qcn6122;
++
++/* EXPERIMENT, hardware unverified: TX descriptors (and TX completion ring
++ * entries) per radio in the 256 MiB NSS profile. The IPQ5018 always keeps
++ * 4096; the QCN6122 takes 8192 only when the module parameter asks for it.
++ */
++static inline u32 ath11k_nss_256m_tx_desc(struct ath11k_base *ab)
++{
++	if (ab->hw_rev == ATH11K_HW_QCN6122_HW10 &&
++	    ath11k_nss_tx_desc_qcn6122 == 8192)
++		return 8192;
++
++	return ATH11K_NSS_256M_TX_DESC_LIMIT;
++}
++
+ static inline struct ath11k_skb_cb *ATH11K_SKB_CB(struct sk_buff *skb)
+ {
+ 	BUILD_BUG_ON(sizeof(struct ath11k_skb_cb) >
+diff --git a/drivers/net/wireless/ath/ath11k/dp.c b/drivers/net/wireless/ath/ath11k/dp.c
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -411,7 +411,7 @@
+ 	/* Keep the allocation decision stable through NSS recovery. */
+ 	if (!dp->host_tx_allocated)
+ 		tx_comp_entries = min_t(u32, tx_comp_entries,
+-					ATH11K_NSS_256M_TX_DESC_LIMIT);
++					ath11k_nss_256m_tx_desc(ab));
+ 
+ 	ret = ath11k_dp_srng_setup(ab, &dp->wbm_desc_rel_ring,
+ 				   HAL_SW2WBM_RELEASE, 0, 0,
+diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -2774,7 +2774,7 @@
+ 	int ret = 0;
+ 
+ 	if (ath11k_nss_256m_enabled(ar->ab))
+-		buf_sz = min(buf_sz, ATH11K_NSS_256M_TX_DESC_LIMIT);
++		buf_sz = min_t(int, buf_sz, ath11k_nss_256m_tx_desc(ar->ab));
+ 
+ 	wlmsg = kzalloc(sizeof(struct nss_wifili_msg), GFP_ATOMIC);
+ 	if (!wlmsg)
+@@ -2949,9 +2949,9 @@
+ 	}
+ 
+ 	if (ath11k_nss_256m_enabled(ab)) {
+-		tx_desc_limit_0 = ATH11K_NSS_256M_TX_DESC_LIMIT;
++		tx_desc_limit_0 = ath11k_nss_256m_tx_desc(ab);
+ 		if (dim->num_pool == 2)
+-			tx_desc_limit_1 = ATH11K_NSS_256M_TX_DESC_LIMIT;
++			tx_desc_limit_1 = ath11k_nss_256m_tx_desc(ab);
+ 	}
+ 
+ 	dim->num_tx_desc = tx_desc_limit_0;
+@@ -2971,7 +2971,7 @@
+ 
+ 	if (ath11k_nss_256m_enabled(ab))
+ 		ath11k_dbg(ab, ATH11K_DBG_DP_TX, "NSS 256 MiB: TX desc pools=%u desc=%u bytes=%u\n",
+-			   dim->num_pool, ATH11K_NSS_256M_TX_DESC_LIMIT,
++			   dim->num_pool, ath11k_nss_256m_tx_desc(ab),
+ 			   required_size + required_size_ext);
+ 
+ 	if (ath11k_nss_tx_desc_mem_alloc(ab, required_size, &page_idx)) {
