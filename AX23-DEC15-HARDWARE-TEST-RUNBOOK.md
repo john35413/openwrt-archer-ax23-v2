@@ -22,12 +22,10 @@ The run order below is unchanged. **Stage A** is step 1 (unchanged ON-3b, measur
 
 **Before power-on.** All three images arm Wi-Fi NSS and bring up both APs by themselves (`country US`, channels 1 and 36, a preset WPA2 key that anyone with the public image has). Confirm this is legal where the tester is, or do not boot. Test on an isolated wired network with no private devices; change country and key from UART as soon as the shell is up.
 
-**Stage B, before any traffic** (stop on any failure):
+**Stage B, before any traffic** (stop on any failure). Copy `tools/ramtest/ax23-ramboot-check.sh` from this branch to `/tmp` first: it requires all 16 named partitions read-only, which the copy attached to the ramtest-4 release does not count.
 
 ```sh
-cat /proc/mtd; for m in /sys/class/mtd/mtd[0-9]; do echo "$m $(cat $m/name) $(cat $m/flags)"; done   # 16 partitions, none writeable (flag bit 0x400 clear)
-cat /sys/class/ubi/ubi*/ro_mode                      # 1
-grep -c . /proc/device-tree/ax23,ram-test-read-only  # marker present
+sh /tmp/ax23-ramboot-check.sh early                  # must print the 16-partition PASS line and failures=0
 ls /sys/class/ieee80211                              # two radios
 dmesg | grep 'NSS 256 MiB: active'                   # tx_desc=4096 on both
 dmesg | grep -iE 'radio buf cfg|TX desc radio limit' # must be empty
