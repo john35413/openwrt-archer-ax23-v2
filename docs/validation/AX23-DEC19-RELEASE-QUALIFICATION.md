@@ -74,3 +74,28 @@ This is a **proposed** engineering roadmap and acceptance matrix, not a release 
 - **Veraxis/authorized tester:** attended recoverable hardware sessions, complete receiver-side logs and safety gate evidence.
 
 **Current decision:** No descriptor default change; request isolated pbuf branch; schedule the next controlled test only when the tester is available. The next output should be either a reviewed/host-tested pbuf correctness patch or a synchronized performance dataset, not another speculative optimization.
+
+## Status matrix (19 December 2026, evening)
+
+PASS = verified for the stated scope. CONDITIONAL = verified in part (family D RAM boot or host tests only). BLOCKED = needs hardware not currently available. FAIL = a reproduced defect with no fix. Nothing is FAIL today. Companion to the per-row [readiness matrix](AX23-RELEASE-READINESS-MATRIX.md); the evidence column names the source.
+
+| Area | Status | Evidence / what is missing |
+|---|---|---|
+| Core boot and host path | CONDITIONAL | AX21 v5 family D RAM boots, 16 MTD read-only, `failures=0` (RAMTEST-4 retest audit). Family C bootloop open |
+| Pbuf single owner (`006a42f` + `b3ae2f3`) | CONDITIONAL | Host: `ax23-pbuf.test.sh` 38/38 under dash and BusyBox ash with the pinned `13b4ecf` init; new cases fail on the old predicate ([review](AX23-DEC19-PBUF-006A42F-REVIEW.md)). Hardware boot with the new image not yet run |
+| Wired NSS | CONDITIONAL | Family D RAM boot; LAN-WAN accelerated flow count still OPEN (readiness matrix) |
+| Wi-Fi NSS | CONDITIONAL | Boots, 872 / 888 Mbit/s mean download, one client, one pass each; no positive `RADIO_BUF_CFG` ACK; descriptor peak 740 / 2136 of 4096 / 8192, 0 allocation failures. Keep 4096 |
+| Q6 / root-PD recovery | BLOCKED | Host model S1-S10 only (`check_mpd_recovery.py`, needs the built kernel source, not re-run this session); no hardware recovery event captured |
+| Memory stability | CONDITIONAL | M1/M2 floors met on family D (readiness matrix); 2 h soak OPEN; `MemAvailable` ended 5,260 kB below start in the experiment image ([OCM audit](AX23-DEC19-OCM-PHASE-AUDIT.md)) |
+| OCM allocation failures | CONDITIONAL | 70,171 / 33,316 attempts, DDR counter flat, no drop shown; direction and fallback unproven ([analysis](AX23-DEC19-WAN-DISCARDS-AND-OCM-ANALYSIS.md)) |
+| WAN flow control / ingress discards | CONDITIONAL | `dot1dTpPortInDiscards` +175,553 / +248,023, upload-dominant, also on ON-3b; cause unproven, H1 leading. One read-only measurement set decides it ([package](AX23-DEC19-HW-TEST-PACKAGE.md) section 5) |
+| IPv4 / IPv6 | BLOCKED | AP/IPv4 row OPEN on family D; IPv6 not testable on ramtest images |
+| VLAN isolation | BLOCKED | DSA VLAN config in source/host tests only (readiness matrix row OPEN) |
+| DHCP / DNS | BLOCKED | `test_ax23_dhcp_diag.py` passes (host); no AP-level hardware run |
+| Firewall / NAT / flowtable ownership | CONDITIONAL | fw4 guard host tests (12/12 per readiness matrix) and `nss-wifi-experiment.test.sh` pass; no hardware flow-ownership run |
+| LuCI | BLOCKED | No evidence collected |
+| Settings persistence across upgrade | CONDITIONAL | `test_ax23_nss_default_preserves_disable.py` passes (host); no upgrade on hardware |
+| A/B recovery and safe sysupgrade | CONDITIONAL | `test_ax23_ab_sysupgrade.py` passes (host); no hardware slot-switch or rollback. NAND writes are out of scope until approved |
+| Watchdog behaviour | BLOCKED | No evidence |
+| Long-running stability (24 h) | BLOCKED | No evidence |
+| Family C (AX23 v2) compatibility | BLOCKED | Needs an owner-approved family C unit with UART and RAM boot ([package](AX23-DEC19-HW-TEST-PACKAGE.md) section 7) |
