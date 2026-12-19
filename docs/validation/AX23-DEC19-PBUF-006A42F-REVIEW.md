@@ -4,7 +4,26 @@
 **Upstream:** [Sply-Dev/openwrt-archer-ax23-v2](https://github.com/Sply-Dev/openwrt-archer-ax23-v2/tree/fix/ax23-pbuf-single-owner), commit `006a42ffc347f8a51199b0688cdc926232837c3a`.  
 **Scope:** static review of all three changed files and reproduction of the readiness predicate in isolated POSIX-shell fixtures. **This is not a full execution of upstream `ax23-pbuf.test.sh`**, not a firmware compilation or hardware result. The pristine mac80211 init input needed to execute the *full* upstream suite was not available in the local test runtime.
 
-## Primary finding — the readiness predicate is permissive (P2, fix recommended before new RAM-test)
+## Update (later on 19 December): full suite executed, readiness predicate fixed
+
+**Supersedes the "not a full execution" caveat below.** The pristine mac80211 `qca-nss-pbuf.init` is the file at `13b4ecf` (`package/kernel/mac80211/files/qca-nss-pbuf.init`, sha256 `5e3721c7...2d4e`, matches the pin in the test). With it as `PBUF_INIT_REF`:
+
+| Run | dash | BusyBox ash |
+|---|---|---|
+| `ax23-pbuf.test.sh` at `006a42f` (original tests, original predicate) | pass | pass |
+| same suite with the extended readiness cases, original predicate | **fails** at `ax23:no-status` | **fails** at `ax23:no-status` |
+| same suite after `b3ae2f3` | **38/38 pass** | **38/38 pass** |
+| `tests/nss-wifi-experiment.test.sh`, `tests/nss-wifi-init-fallback.test.sh`, `package/nss/nss-tools/tests/*.test.py`, `tests/host` unittest discovery (OK, 1 skipped) | pass, identical before and after | |
+
+**Driver semantics checked** (`package/kernel/qca-dwmac-nss/src/qca_dwmac_nss.c`, `dwmac_nss_status_show`, state names `idle|armed|overridden|started`): every port line is `phys_if <n>: <state> dev=<name> ...`, so a started port is always followed by a space, and the debugfs `status` file is created unconditionally at module init. A missing file therefore means the glue is not loaded (core probing is deferred until a port is armed, see the `deferring NSS core probe` path), not "status optional". The AX23 branch now fails closed on it. In the normal flow nothing changes: `nss-dwmac-up` already refuses to continue unless `fw_started` (line 345) saw the glue status, before any `pbuf_tune` call, so the stricter check only matters for early or out-of-order calls.
+
+**Other points checked**
+- Only one automatic pbuf caller remains on the AX23: `nss.init` also calls `qca-nss-pbuf start`, but `nss-tools` and `nss-tools-dwmac` each install `/etc/init.d/nss` and are mutually exclusive; the AX23 uses `nss-dwmac.init`, which does not call it.
+- `boot()` without an executable `nss-dwmac-up` falls back to `start` (tested, `ax23:none:start`). No second owner exists in that case, so it is not a double allocation.
+- Manual `service qca-nss-pbuf restart` after boot: the `reused` scenario (already-aligned readback) writes nothing new and still reports the marker.
+- Not changed: `fw_started` in `nss-dwmac-up` still uses an unanchored `grep -q started`. Status lines contain `started` only as the state name, so no false positive is reachable today; tighten it only if the status format grows.
+
+## Original finding (before the fix) — the readiness predicate is permissive (P2, fix recommended before new RAM-test)
 
 Current `nss-dwmac-up`:
 
@@ -58,6 +77,6 @@ The proposed predicate passed **8/8 targeted checks under dash and 8/8 under Bus
 
 ## Recommendation
 
-**Conditional review pass for the single-owner design; hold hardware candidate until the readiness test is tightened or its optional-status contract explicitly justified, and until complete dash/BusyBox-ash host tests pass.** Retain 4096 TX descriptor default, accepted baseline and RAM-only safety rules. Do not merge this review branch to production and do not NAND flash.
+**Review pass for the single-owner design with the readiness fix (`b3ae2f3`) applied; full host suite passes under dash and BusyBox ash.** Hardware confirmation of the boot sequence on a RAM boot is still required. Retain 4096 TX descriptor default, accepted baseline and RAM-only safety rules. Do not merge this review branch to production and do not NAND flash.
 
 Next upstream tests should include the two readiness counterexamples, missing DWMAC executable, degraded wired-only reporting, multiple valid phys_if records, and complete current-invocation marker verification.
