@@ -13,6 +13,7 @@ A RAM-only FIT was built locally from this branch (`da1f7c0`) and passed the off
 | FIT SHA-256 | `57f8003fdda1635922681c6c0e871cf3ebe07a1ebcdad67a3f74f124c179cc4e` (12,730,760 bytes) |
 | Contains | `006a42f` + `b3ae2f3` `nss-dwmac-up` (byte-identical to the branch file), pbuf init patch staged from the branch, candidate-A DTS (pinned AX23 DTS plus patch `0001`), manual Stage 4a gate, ATH_DEBUG `ath11k` |
 | Not in it | LuCI, uhttpd, a sysupgrade or factory image |
+| Build guard | Built before the input checks existed (`research/dec19-build-provenance`: pinned DTS, required-file sync, rootfs byte check); its installed `nss-dwmac-up` was compared by hand instead. A rebuild from that branch checks both automatically |
 | Use | Sply or Veraxis should build their own from the branch with their pinned inputs and compare hashes; this FIT is a cross-check, not a deliverable. If a tester uses it, the sections below apply unchanged |
 
 ## 1. Boot and safety gates (all must hold before any traffic)
