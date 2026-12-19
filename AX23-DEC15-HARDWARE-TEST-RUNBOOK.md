@@ -10,6 +10,45 @@
 - Install the already validated collector 83baf0d and reporter 333932d in RAM using the project's existing handoff. Do not recreate or edit either tool. Use schema-v2 E captures and keep the raw output. Confirm the reporter labels the aggregate offload verdict `INCONCLUSIVE`; it cannot establish flow ownership by itself.
 - Verify the practical wired ceiling `C` in each direction on the same server/cabling. Do not use an Internet speed test.
 
+## Dec 16 RAM-only images (release v0.8.1-refb-ramtest-4)
+
+The run order below is unchanged. **Stage A** is step 1 (unchanged ON-3b, measured with section 4a). **Stage B** is the correctness image, **Stage C** the experiment image.
+
+| Stage | Image | SHA256 |
+|---|---|---|
+| A | `ax23-ramtest3b-on.itb` | `9c507fe6bdcbaa9286f80cd6ef63b8f56ffaaa115d65811a18f301d53bb4652e` |
+| B | `ax23-ramtest-dec16-correctness.itb` | `8c847b628a5e305ca1a97bc963ca9b21abcb166de2ec4466f7a1e8dc2ad3ff3a` |
+| C | `ax23-ramtest-dec16-experiment.itb` | `db9ff7fdd1ce912856818d657fed49ebf57af90e7f1521078724a2817fdf07be` |
+
+**Before power-on.** All three images arm Wi-Fi NSS and bring up both APs by themselves (`country US`, channels 1 and 36, a preset WPA2 key that anyone with the public image has). Confirm this is legal where the tester is, or do not boot. Test on an isolated wired network with no private devices; change country and key from UART as soon as the shell is up.
+
+**Stage B, before any traffic** (stop on any failure). Copy `tools/ramtest/ax23-ramboot-check.sh` from this branch to `/tmp` first: it requires all 16 named partitions read-only, which the copy attached to the ramtest-4 release does not count.
+
+```sh
+sh /tmp/ax23-ramboot-check.sh early                  # must print the 16-partition PASS line and failures=0
+ls /sys/class/ieee80211                              # two radios
+dmesg | grep 'NSS 256 MiB: active'                   # tx_desc=4096 on both
+dmesg | grep -iE 'radio buf cfg|TX desc radio limit' # must be empty
+cat /proc/sys/dev/nss/n2hcfg/extra_pbuf_core0 /proc/sys/dev/nss/n2hcfg/n2h_high_water_core0   # 802816, 16336
+logread | grep AX23-pbuf                             # writes-complete wifi=unchanged
+nss-status; grep MemAvailable /proc/meminfo
+```
+
+An empty `radio buf cfg` result means no failure was reported, not that an ACK was seen (success only logs with the NSS debug bit). A timeout does not establish that the firmware kept its defaults. `/etc/nss/wifi-stage4a-gates` is an inherited record from another artifact: judge memory from live values only.
+
+**Stage C**, only after Stage B passes, before any traffic:
+
+```sh
+cat /sys/module/ath11k/parameters/nss_tx_desc_qcn6122   # 8192
+dmesg | grep 'NSS 256 MiB: active'                      # b00a040.wifi tx_desc=8192, c000000.wifi tx_desc=4096
+```
+
+If either differs, the run is **invalid** for the 8192 experiment. Repeat the Stage B checks.
+
+**Comparison (B against C).** Same unit, client, position, channel and endpoints; at least three repetitions per image and direction, each with section 4a. Compare median and p10 receiver throughput and its variability, TX descriptor allocation failures and enqueue drops, OCM failures and DDR buffers, host and NSS CPU, memory and recovery, firmware recovery events, Wi-Fi retries, latency and TCP retransmits, PAUSE counters. Normalize counters per transferred packet and byte. A brief peak above 900 Mbps is not success. Stop on RADIO_BUF_CFG NACK or timeout, MemAvailable below the gates, kernel fault, allocation failure, firmware crash or unstable networking.
+
+Stage A is a different build from B, so A to B differences are not attributable to one change.
+
 ## Run order
 
 ### 1. Accepted baseline, unchanged ON-3b

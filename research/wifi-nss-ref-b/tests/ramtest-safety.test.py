@@ -263,7 +263,8 @@ with tempfile.TemporaryDirectory() as d:
         (f / "proc/device-tree/ax23,ram-test-read-only").write_text(marker)
         (f / "proc/mounts").write_text("rootfs / rootfs rw 0 0\n" + mounts)
         (f / "proc/mtd").write_text("dev: size erasesize name\n")
-        for i, n in enumerate(("0:SBL1", "0:APPSBLENV", "rootfs", "data", "tp_data")):
+        for i, n in enumerate(("0:SBL1", "0:APPSBLENV", "rootfs", "data", "tp_data", "0:MIBIB", "0:BOOTCONFIG", "0:BOOTCONFIG1",
+                               "0:QSEE", "0:DEVCFG", "0:CDT", "0:APPSBL", "0:ART", "0:TRAINING", "rootfs_1", "radio")):
             m = f / f"sys/class/mtd/mtd{i}"
             m.mkdir(parents=True)
             (m / "name").write_text(n + "\n")

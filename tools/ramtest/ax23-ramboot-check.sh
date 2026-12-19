@@ -86,8 +86,13 @@ sec "MTD write protection (DT read-only flags)"
 STRICT=0; [ -e /proc/device-tree/ax23,ram-test-read-only ] && STRICT=1
 echo "RAM-test read-only image: $STRICT (1 = every partition must be read-only)"
 # MTD_WRITEABLE = 0x400 in /sys/class/mtd/mtdN/flags
+nmtd=0; seen=; bad=$FAIL
 for d in /sys/class/mtd/mtd[0-9]*; do
-  [ -f "$d/name" ] || continue; n=$(cat $d/name); f=$(cat $d/flags)
+  [ -f "$d/name" ] || continue; n=$(cat $d/name); f=$(cat $d/flags 2>/dev/null)
+  nmtd=$((nmtd+1)); seen="$seen $n"
+  # an empty value evaluates to 0, which would read as read-only
+  case "$f" in 0x|0x*[!0-9a-fA-F]*) f=;; 0x*) ;; *) f=;; esac
+  [ -n "$f" ] || { fail "$(basename $d) $n: flags unreadable or malformed"; continue; }
   w=$(( f & 0x400 )); [ $w -ne 0 ] && st=WRITABLE || st=ro
   echo "$(basename $d) $n flags=$f $st"
   if [ $STRICT = 1 ]; then [ $w -eq 0 ] || fail "$n must be read-only in the RAM-test image"; continue; fi
@@ -96,6 +101,14 @@ for d in /sys/class/mtd/mtd[0-9]*; do
   esac
 done
 cat /proc/mtd
+if [ $STRICT = 1 ]; then
+  for n in 0:SBL1 0:MIBIB 0:BOOTCONFIG 0:BOOTCONFIG1 0:QSEE 0:DEVCFG 0:CDT 0:APPSBLENV 0:APPSBL 0:ART 0:TRAINING rootfs rootfs_1 tp_data radio data; do
+    c=0; for s in $seen; do [ "$s" = "$n" ] && c=$((c+1)); done
+    [ $c -eq 1 ] || fail "MTD partition $n: found $c, expected 1"
+  done
+  [ $nmtd -eq 16 ] || fail "expected 16 MTD partitions, found $nmtd"
+  [ $FAIL -ne $bad ] || pass "16 expected MTD partitions, all read-only"
+fi
 
 sec "UBI / flash kernel messages"
 dmesg | grep -iE 'ubi|mtd|nand|spinand|EROFS|read-only' | mask | tail -30
