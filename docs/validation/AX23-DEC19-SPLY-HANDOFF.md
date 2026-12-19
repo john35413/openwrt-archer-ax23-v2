@@ -1,6 +1,6 @@
-# Handoff to Sply (consolidated draft, 19 December 2026)
+# Handoff to Sply (sent 19 December 2026)
 
-**Not sent.** Nothing has been posted, emailed or merged. Everything below is host-tested or offline analysis; nothing is hardware-validated, and nothing was booted or flashed.
+**Sent** on 19 December 2026 by email (Gmail message `1a28eeb363667dce`, reply in thread `1a24926479787d35`) from Giannis to Sply, with user approval; the exact text is at the end of this file. Nothing was posted or merged. The material below is the working record behind it: everything is host-tested or offline analysis; nothing is hardware-validated, and nothing was booted or flashed. The links below that name a branch are to the state when the email was sent (provenance branch tip `77a46fd`); this documentation commit is the only change after it.
 
 ## Links
 
@@ -58,25 +58,58 @@ Limits: the build path itself was not re-run after the input checks were added; 
 
 ---
 
-**Draft email (for approval, not sent)**
+**Email as sent (19 December 2026, plain text, unchanged)**
 
-Subject: AX23 pbuf single-owner: readiness fix, per-direction retest analysis, build provenance
+To: Sply (the maintainer, existing thread)
+
+Subject: Re: AX23 v2: PR #7 merged + v0.8-1-beta branch (wired NSS + 0026/0027) ready for review
 
 Hi Sply,
 
-Summary of the 19 December work on top of your `fix/ax23-pbuf-single-owner` (`006a42f`). Everything is host-tested or offline; nothing was booted, flashed or posted.
+Thanks for the pbuf review branch (fix/ax23-pbuf-single-owner, 006a42f). Below is the consolidated result of my 19 December pass on top of it.
 
-1. **One fix for review:** `b3ae2f3` makes an absent DWMAC status count as "not ready" in `nss_core_ready()` and anchors the `started` match. Five new cases fail on the old predicate; `ax23-pbuf.test.sh` is 38/38 under dash and BusyBox ash with the pristine `13b4ecf` init. Normal boot behaviour is unchanged. https://github.com/john35413/openwrt-archer-ax23-v2/commit/b3ae2f3f9ce32ca74db5f7068b63641d103ea665
+Scope up front: everything here is host-tested or offline analysis. Nothing was booted or flashed, and nothing is hardware-validated.
 
-2. **Veraxis retest, per direction** (5 s samplers, intervals split by WAN byte direction). WAN ingress discards (175,553 / 248,023) and CPU-port PAUSE occur only in upload and the transition intervals next to it, and move together (partial r 0.98 with rate removed); small ACK-size frames, no reverse pause, no link errors. OCM allocation failures (70,171 / 33,316) occur only in download, concentrated in the worst third of the intervals of a failing run, independent of rate and of the sampled free minimum; they are attempts, not drops, and the TX descriptor counters stay 0. Separate tracks; neither supports changing descriptors. A 2.5G CPU port feeding a 1G `wan` fits the discards, but a wired-only upload decides it, and I could not find a cause for the OCM bursts. https://github.com/john35413/openwrt-archer-ax23-v2/tree/research/dec19-wan-ocm-directional
+What I would like you to review
+1. The readiness fix b3ae2f3 on top of your single-owner design.
+2. 999-999-06 (root-PD notifier NULL-ab fix, sha256 ecaece59..., the attachment from your Issue #10 comment): could you publish it in your repository, or tell me where it lives? A build from the repository alone cannot reproduce your images without it. I treat it as an external, hash-pinned dependency and did not copy it.
+3. The build-provenance improvements on research/dec19-build-provenance, to take or reject.
 
-3. **RAM-only build from the branch:** offline gate A-D 20/20, FIT `57f8003f…`, kept local, never booted. It exposed two problems in `build-refb-ramtest.sh`: no `package/` sync (a stale core built a FIT without the fix and still passed) and a DTS pin that failed only at step 2. Proposed fix, with tests: pinned-DTS and required-file checks before any step, explicit sync of listed files only, and a rootfs byte check after the gate. https://github.com/john35413/openwrt-archer-ax23-v2/tree/research/dec19-build-provenance
+1. pbuf fix (host-tested only)
+nss_core_ready() in nss-dwmac-up treated an absent DWMAC status as ready and matched "started" as a prefix. Absent status now means not ready, and the match is ^phys_if [0-9]+: started([[:space:]]|$). Five new cases fail on the old predicate; ax23-pbuf.test.sh is 38/38 under dash and BusyBox ash against the pristine 13b4ecf init. That is script-level testing: I have not seen this behave on a board.
+https://github.com/john35413/openwrt-archer-ax23-v2/commit/b3ae2f3f9ce32ca74db5f7068b63641d103ea665
+https://github.com/john35413/openwrt-archer-ax23-v2/tree/research/dec19-pbuf-fix
 
-4. **Module reproducibility:** 69 of 70 modules of your correctness image reproduce byte for byte; `ath11k_ahb` matches once your `999-999-06` is added (with `999-999-11` also your experiment image). I treated `999-999-06` as a hash-pinned external dependency and did not copy it. Could you publish it in your repository, or tell me where it lives?
+2. Build provenance (two separate states)
+- Earlier RAM-only FIT, built from da1f7c0: offline gate A-D passed 20/20, SHA-256 57f8003f..., kept local, never booted. It exposed two problems in build-refb-ramtest.sh: the script never syncs package/, so a core holding an older nss-dwmac-up built a FIT without the fix that still passed the gate; and the pinned AX23 DTS (e7a59e65, the file in 91ead84) fails only at step 2 when the core holds the research-staged DTS (dc2738d9).
+- Newer changes, not yet run in a full firmware build: tools/ramtest/check_build_inputs.py refuses the wrong DTS before any step, refuses stale required files (required-sources.txt, one entry today), AX23_RAMTEST_SYNC=1 copies exactly those files and keeps the old copy, and a rootfs byte check runs after the gate. 13 unit tests on synthetic repos (4 fail when the comparisons are disabled), plus a read-only check of the cached core that reproduced the DTS refusal. The complete build path was not re-run after these changes, and the old FIT predates them.
+- Limit: the rootfs check compares the staged root, not the unpacked final FIT. Please treat that as unverified.
+- The new tooling should be exercised in the next firmware build before any hardware boot.
+https://github.com/john35413/openwrt-archer-ax23-v2/tree/77a46fd57e422037be3a2dbd5830799200a89125
+https://github.com/john35413/openwrt-archer-ax23-v2/blob/77a46fd57e422037be3a2dbd5830799200a89125/tools/ramtest/check_build_inputs.py
 
-5. **Small notes:** `fw_started` is correct against the real status format (no change made); the `&gmac1` pause comment is now limited to family D evidence on my branch; the build script's `ath11k-ahb` comment said `debug_mask=0x61`, which oopses without `999-999-06`.
+3. Test status, including what is not covered
+- tests/host discovery on a clean export: 250 run, OK, 3 skipped (the fw4 group, no firewall4 source available in that run, it passed 30/30 earlier with the pinned b6e5157; and two DTS cases that need 91ead84 history). ramtest-config, ramtest-artifacts and the stage4a checks pass.
+- ramtest-safety (36/36) and ax23-pbuf were not re-run after the provenance changes; inputs unchanged.
+- Negative controls are partial: check_ax23_tx_resources.py detects the pristine pre-999-999-04 dp_tx.c.orig, and both it and check_ath11k_cleanup.py fail on mutated inputs. For the 0026 accounting order and the dp.c error unwind I could not recover pristine pre-fix sources, so those two have mutation controls only.
 
-Still open: one attended RAM boot per the test package on the branch (pbuf lines, wired-only upload, 1 s counters), a family C unit, sustained goodput series, positive `RADIO_BUF_CFG` ACK, and 24 h stability. I did not touch descriptors (4096 stays), reserved memory or any switch setting.
+4. Module reproducibility
+An independent rebuild reproduces 69 of the 70 modules of your correctness image byte for byte. ath11k_ahb differs by one string until 999-999-06 is added; then ath11k and ath11k_ahb match your correctness image, and with 999-999-11 (our isolated QCN6122 descriptor experiment, not proposed for merging) your experiment image. This supports that the images came from the published patch set.
+
+5. Retest analysis (Veraxis ZIP; AX21 v5, family D data only)
+- WAN ingress discards (175,553 / 248,023) occur in upload and the transition intervals next to it and move with CPU-port PAUSE (partial r 0.98 with rate removed); small ACK-size frames, no reverse pause, no link errors. A 2.5G CPU port feeding a 1G wan is the leading hypothesis, not a proven root cause: the mechanism is not demonstrated, and a wired-only upload would decide it.
+- OCM allocation failures (70,171 / 33,316) occur only in download intervals, concentrated in the worst third of a failing run, independent of rate and of the sampled free minimum; attempts, not drops; TX descriptor counters stay 0. I found no cause.
+- These are separate tracks. Neither supports changing descriptors (4096 stays), pbuf sizes or any switch setting.
+- Everything above is measured on family D. AX23 v2 (family C) is unmeasured, so applying it there is an assumption, not evidence. I limited the &gmac1 pause comment in the DTS to family D accordingly (comment only, on my branch; your pinned 91ead84 keeps the old text).
+https://github.com/john35413/openwrt-archer-ax23-v2/tree/research/dec19-wan-ocm-directional
+
+6. Small notes
+- fw_started (grep -q started) is correct against the real status format but not exercised by any test; I left it unchanged. Anchoring it like nss_core_ready is your call.
+- The generated ath11k-ahb comment said debug_mask=0x61, which oopses without 999-999-06; it now says 0x60.
+
+Still open (all need hardware): one attended RAM boot per the test package on the branch (pbuf lines first, then a wired-only upload with 1 s counters), a family C unit with UART, a sustained goodput series, a positive RADIO_BUF_CFG ACK, and 24 h stability.
+
+I will wait for your feedback before deciding the next step.
 
 Thanks,
 Giannis
