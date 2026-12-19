@@ -1,5 +1,7 @@
 # AX23 WAN ingress discards and OCM pressure: what the evidence supports
 
+> **Update (19 December, later):** the retest ZIP has now been downloaded and analysed per direction: see [the directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md). It supports H1, rules out H2, H3 and H4 for these two runs, and shows the OCM failures occur only in download. The text below is the original pre-download reasoning; where it conflicts, the directional analysis wins. The OCM inference about the 34/1500 minimum is also tightened there.
+
 **Date:** 19 December 2026. **Scope:** analysis of published AX21 v5 (family D) RAMTEST-4 numbers and repo source. No hardware, no register or flow-control change. Companion to [the OCM phase audit](AX23-DEC19-OCM-PHASE-AUDIT.md) and [the hardware package](AX23-DEC19-HW-TEST-PACKAGE.md).
 
 ## 1. WAN ingress discards (RTL8365MB switch) — separate track from OCM
@@ -22,7 +24,7 @@
 
 **Do not do:** change pause or flow-control bits, switch buffer thresholds or the EFID mapping to chase this. If H1 holds and the ISP-side partner does not advertise pause (`ethtool wan`, "Link partner advertised pause frame use"), enabling pause on `wan` cannot help, and the lever would be limiting the rate into `wan`, a separate design decision.
 
-**What answers it with data we may already have:** the `ocm-phases.gz` files in the Veraxis RAMTEST-4 retest ZIP contain `ethtool -S eth0/wan/lan1` every ~5 s with phase labels. Per contiguous phase group, compute the deltas of `dot1dTpPortInDiscards` (wan), `s00_p06_dot3OutPauseFrames`, `eth0 mmc_rx_pause_frames`/`mmc_tx_pause_frames` and `wan` in-octets/in-packets, exactly as the OCM audit did. H1 versus H2 is decided by whether idle and down-recovery phases are flat. The ZIP has not been downloaded in this session.
+**What answers it with data we may already have:** the `ocm-phases.gz` files in the Veraxis RAMTEST-4 retest ZIP contain `ethtool -S eth0/wan/lan1` every ~5 s with phase labels. Per contiguous phase group, compute the deltas of `dot1dTpPortInDiscards` (wan), `s00_p06_dot3OutPauseFrames`, `eth0 mmc_rx_pause_frames`/`mmc_tx_pause_frames` and `wan` in-octets/in-packets, exactly as the OCM audit did. H1 versus H2 is decided by whether idle and down-recovery phases are flat. (Done later the same day: [directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md).)
 
 **Decisive hardware set (read-only, about 20 minutes, no changes):** before traffic `ethtool wan; ethtool -a wan; ethtool -a eth0`; then phases idle / down / up / bidir / recovery from [the 4a runbook](../../AX23-DEC15-HARDWARE-TEST-RUNBOOK.md) with `ethtool -S eth0 wan lan1` at 1 s instead of 5 s; plus one **wired-only** upload (PC on lan1, `iperf3 -c <WAN server>` at 900 Mbit/s UDP and TCP, no Wi-Fi client). Wired-only discards without Wi-Fi mean it is purely a switch/CPU-port item.
 
