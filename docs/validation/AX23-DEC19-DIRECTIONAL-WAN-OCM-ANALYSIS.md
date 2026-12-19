@@ -69,6 +69,16 @@ The 180 and 15,076 are one end-of-upload interval classed idle (the rate had alr
 - Correctness had 2.1x the failures of the experiment image in this pass; one pass each cannot rank them. 8192 descriptors stay unproven as a remedy.
 - The failures are allocation attempts, not drops. No counter in this capture shows lost packets (WAN-out packets at download, 166,902 and 171,803, match the client's ACKs received on the radio, 166,550 and 171,244).
 
+**Clustering, second pass** (`tools/review/ramtest4-retest/ocm_clustering.py`, counter-only CSVs, descriptive; n = 21 download intervals per image):
+
+- Inside a failing run the failures sit in one or two intervals: the worst third of the intervals holds 50-100% of that run's failures.
+- Whether a run fails does not follow its rate. Mean download rate of the three failure-free runs is 645, 831 and 822 Mbit/s; the nine failing runs span 618-841.
+- Spearman rank correlation of the per-interval failures with WAN download rate, `n2h_rx_pkts`, `n2h_tx_pkts` and `wifili_tx_sent` stays within -0.26..0.03 in both images. With the sampled free minimum it is -0.31 and -0.25: the expected sign for depletion but too weak to rely on at n = 21 and 5 s sampling.
+- With the no-payload failure counter it is 0.87 and 0.76: both counters belong to the same allocation event, not two causes.
+- As parsed here, `wifili_tx_desc_alloc_fail`, `wifili_tcl_ring_full` and `wifili_tx_enqueue_drop` are 0 in every interval of both images, so the TX descriptor pool is not what runs dry in these captures. The Dec 15 capture of a different image (REfgZqHG) reported +554,420 descriptor-allocation failures; that is not comparable with this pass.
+
+This narrows nothing to a cause: the data contains no per-client, per-station or per-radio-rate series that could separate the failing runs from the clean ones.
+
 **Still unknown:** what the OCM payload buffer is used for in the download direction, whether the DDR fallback always succeeds (the counters suggest it, nothing shows it), and why failures concentrate in some runs (up to 26,987) and vanish in others (0) at similar WAN rates.
 
 ## Incidental: QCN6122 FCS errors

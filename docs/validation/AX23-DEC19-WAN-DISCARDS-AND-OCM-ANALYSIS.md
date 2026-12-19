@@ -8,10 +8,10 @@
 
 **Measured** (Issue #10, Dec 15 and Dec 19 comments):
 
-- `dot1dTpPortInDiscards` on `wan`: +175,553 (correctness 4096), +248,023 (experiment 8192), 110,184 on ON-3b in the earlier run. Almost all during upload.
+- `dot1dTpPortInDiscards` on `wan`: +175,553 (correctness 4096), +248,023 (experiment 8192), 110,184 on ON-3b in the earlier run. Per direction (see the [directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md)): 100% and 99.9% in upload intervals and the transition intervals next to them, none in download, for the two retest images.
 - `wan` is 1 Gbit/s with flow control off; `eth0` (CPU port, GMAC1) is 2.5 Gbit/s with flow control on.
-- Dec 15: the switch's CPU port emitted `s00_p06_dot3OutPauseFrames` 791,004 + 581,956 and `eth0 mmc_rx_pause_frames` matched 1:1. So pause from the switch to the GMAC is real on family D. The DTS comment saying the pause bits were "not independently re-verified" (`ipq5018-archer-ax23-v2.dts`, near the gmac1 node) is out of date for family D; family C is still unmeasured.
-- Dec 15: `ifOutDiscards` and `etherStatsDropEvents` stayed 0 on all ports. Dec 18 PAUSE appeared only in upload and bidirectional.
+- Dec 15: the switch's CPU port emitted `s00_p06_dot3OutPauseFrames` 791,004 + 581,956 and `eth0 mmc_rx_pause_frames` matched 1:1. So pause from the switch to the GMAC is real on family D. The DTS comment saying the pause bits were "not independently re-verified" (`ipq5018-archer-ax23-v2.dts`, near the gmac1 node) was out of date for family D and is reworded on branch `research/dec19-build-provenance`; the pinned build input (`91ead84`) still carries the old comment. Family C is still unmeasured, and the counters show the switch pausing the GMAC, not that the pause prevents loss.
+- Dec 15: `ifOutDiscards` and `etherStatsDropEvents` stayed 0 on all ports. In the Dec 18 retest PAUSE appeared only in upload and the transition intervals next to it; that run has no separate bidirectional phase. The Dec 15 capture (different image and run) saw `wan` out-PAUSE of +3,506; the retest saw none on `wan` in either direction. Not reconciled: different sessions.
 
 **What this already rules out:** the discards are not caused by the 4096/8192 Wi-Fi descriptor choice (ON-3b, a different image, shows them too), and are not Wi-Fi-specific until a wired-only run says otherwise. Do not compare 175,553 with 248,023 as a descriptor effect: one pass each, different upload volume.
 
@@ -24,7 +24,7 @@
 
 **Do not do:** change pause or flow-control bits, switch buffer thresholds or the EFID mapping to chase this. If H1 holds and the ISP-side partner does not advertise pause (`ethtool wan`, "Link partner advertised pause frame use"), enabling pause on `wan` cannot help, and the lever would be limiting the rate into `wan`, a separate design decision.
 
-**What answers it with data we may already have:** the `ocm-phases.gz` files in the Veraxis RAMTEST-4 retest ZIP contain `ethtool -S eth0/wan/lan1` every ~5 s with phase labels. Per contiguous phase group, compute the deltas of `dot1dTpPortInDiscards` (wan), `s00_p06_dot3OutPauseFrames`, `eth0 mmc_rx_pause_frames`/`mmc_tx_pause_frames` and `wan` in-octets/in-packets, exactly as the OCM audit did. H1 versus H2 is decided by whether idle and down-recovery phases are flat. (Done later the same day: [directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md).)
+**What answered it (done, see the directional analysis):** the `ocm-phases.gz` files in the Veraxis RAMTEST-4 retest ZIP contain `ethtool -S eth0/wan/lan1` every ~5 s with phase labels. Per contiguous phase group, compute the deltas of `dot1dTpPortInDiscards` (wan), `s00_p06_dot3OutPauseFrames`, `eth0 mmc_rx_pause_frames`/`mmc_tx_pause_frames` and `wan` in-octets/in-packets, exactly as the OCM audit did. H1 versus H2 is decided by whether idle and down-recovery phases are flat. (Done later the same day: [directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md).)
 
 **Decisive hardware set (read-only, about 20 minutes, no changes):** before traffic `ethtool wan; ethtool -a wan; ethtool -a eth0`; then phases idle / down / up / bidir / recovery from [the 4a runbook](../../AX23-DEC15-HARDWARE-TEST-RUNBOOK.md) with `ethtool -S eth0 wan lan1` at 1 s instead of 5 s; plus one **wired-only** upload (PC on lan1, `iperf3 -c <WAN server>` at 900 Mbit/s UDP and TCP, no Wi-Fi client). Wired-only discards without Wi-Fi mean it is purely a switch/CPU-port item.
 
@@ -36,7 +36,7 @@
 
 | Claim | Status |
 |---|---|
-| OCM failures occur during download phases (Sply's directional note) | Reported by Sply; the phase audit shows speedtest phases only, not direction |
+| OCM failures occur during download phases (Sply's directional note) | Confirmed for both retest images by the [directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md): 100% in download intervals, none in upload, idle or recovery. Cause still open |
 | DDR absorbed the overflow | Plausible (DDR failure counter flat) but no positive evidence of the fallback path |
 | Packet loss from OCM failures | Not shown; attempts are not drops |
 | Memory leak | Not shown. `MemAvailable` ended 5,260 kB (experiment) and 944 kB (correctness) below its first idle sample, different baselines; needs a matched 2 h idle plus slab and buddy sampling |
