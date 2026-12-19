@@ -17,7 +17,7 @@ This is a **proposed** engineering roadmap and acceptance matrix, not a release 
 - [x] Independent 275-sample phase-group audit: [OCM report](AX23-DEC19-OCM-PHASE-AUDIT.md).
 - [ ] Collect exact receiver/server goodput time-series on a controlled local path, with per-run MCS/channel/width/RSSI and station details.
 - [ ] Reconcile QCN6122 WIFILI namespace and positive RADIO_BUF_CFG reply; no ACK inferred from silence.
-- [ ] Verify which direction produces OCM pressure and PAUSE-frame bursts.
+- [x] Direction of OCM pressure and PAUSE bursts from the retest ZIP: OCM failures in download only, PAUSE and WAN discards in upload only ([directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md)). Cause of either is still open.
 
 **Decision:** Baseline shows working Wi-Fi NSS on AX21 v5, but a peak screenshot is insufficient for a throughput-stability claim.
 
@@ -85,10 +85,12 @@ PASS = verified for the stated scope. CONDITIONAL = verified in part (family D R
 | Pbuf single owner (`006a42f` + `b3ae2f3`) | CONDITIONAL | Host: `ax23-pbuf.test.sh` 38/38 under dash and BusyBox ash with the pinned `13b4ecf` init; new cases fail on the old predicate ([review](AX23-DEC19-PBUF-006A42F-REVIEW.md)). Hardware boot with the new image not yet run |
 | Wired NSS | CONDITIONAL | Family D RAM boot; LAN-WAN accelerated flow count still OPEN (readiness matrix) |
 | Wi-Fi NSS | CONDITIONAL | Boots, 872 / 888 Mbit/s mean download, one client, one pass each; no positive `RADIO_BUF_CFG` ACK; descriptor peak 740 / 2136 of 4096 / 8192, 0 allocation failures. Keep 4096 |
-| Q6 / root-PD recovery | BLOCKED | Host model S1-S10 only (`check_mpd_recovery.py`, needs the built kernel source, not re-run this session); no hardware recovery event captured |
+| Build provenance of the RAMTEST-4 FITs | CONDITIONAL | 69 of 70 kernel modules byte-identical to the correctness image from an independent rebuild; the 70th, and both image variants of `ath11k`/`ath11k_ahb`, match once the maintainer's `999-999-06` (and `999-999-11` for the experiment) is added. Kernel image and userland not compared ([record](AX23-DEC19-VALIDATION-RECORD.md)) |
+| RAM-only candidate from this branch | CONDITIONAL | Built locally; offline gate `check-refb-ramtest.py` A-D 20/20; FIT `57f8003f…`; installed `nss-dwmac-up` byte-identical to the branch. Never booted, never flashed, not published |
+| Q6 / root-PD recovery | BLOCKED | Host model S1-S10 passes on `qcom_q6v5_mpd.c` rebuilt from the series 0805-0821, and detects the pre-0821 source (`check_mpd_recovery.py`, [validation record](AX23-DEC19-VALIDATION-RECORD.md)); no hardware recovery event captured |
 | Memory stability | CONDITIONAL | M1/M2 floors met on family D (readiness matrix); 2 h soak OPEN; `MemAvailable` ended 5,260 kB below start in the experiment image ([OCM audit](AX23-DEC19-OCM-PHASE-AUDIT.md)) |
-| OCM allocation failures | CONDITIONAL | 70,171 / 33,316 attempts, DDR counter flat, no drop shown; direction and fallback unproven ([analysis](AX23-DEC19-WAN-DISCARDS-AND-OCM-ANALYSIS.md)) |
-| WAN flow control / ingress discards | CONDITIONAL | `dot1dTpPortInDiscards` +175,553 / +248,023, upload-dominant, also on ON-3b; cause unproven, H1 leading. One read-only measurement set decides it ([package](AX23-DEC19-HW-TEST-PACKAGE.md) section 5) |
+| OCM allocation failures | CONDITIONAL | 70,171 / 33,316 attempts, all in download intervals, bursty, uncorrelated with rate and with the sampled free minimum; DDR counter flat and DDR pool never below 82% free; no drop shown; consumer and fallback unproven ([directional analysis](AX23-DEC19-DIRECTIONAL-WAN-OCM-ANALYSIS.md)) |
+| WAN flow control / ingress discards | CONDITIONAL | `dot1dTpPortInDiscards` +175,553 / +248,023, in upload only, locked to CPU-port PAUSE (partial r 0.98 after removing rate), small ACK-size frames, no errors, no reverse pause; H1 leading, H2-H4 ruled out for these runs; mechanism and family C unproven. Wired-only upload decides it ([package](AX23-DEC19-HW-TEST-PACKAGE.md) section 5) |
 | IPv4 / IPv6 | BLOCKED | AP/IPv4 row OPEN on family D; IPv6 not testable on ramtest images |
 | VLAN isolation | BLOCKED | DSA VLAN config in source/host tests only (readiness matrix row OPEN) |
 | DHCP / DNS | BLOCKED | `test_ax23_dhcp_diag.py` passes (host); no AP-level hardware run |
