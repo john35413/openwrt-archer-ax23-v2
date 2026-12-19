@@ -243,9 +243,13 @@
  * onto a single 2.5G link, the same over-subscription scenario a
  * third party measured elsewhere causing roughly 13% UDP loss without
  * pause when the switch could not backpressure the 2.5G GMAC against
- * slower physical ports. Whether this tree's family D driver patches
- * (777-07/777-08) actually program the pause bits for this path has
- * not been independently re-verified alongside this change.
+ * slower physical ports. Family D (AX21 v5) only, RAMTEST-4 retest of
+ * 2026-12-18: during uploads the switch sent PAUSE frames to the GMAC
+ * (eth0 mmc_rx_pause_frames in the millions), so pause is active on this
+ * path there. That data does not show the GMAC throttling because of it,
+ * and the WAN port, which cannot be paused, discarded small ingress
+ * frames in step with it. Patches 777-07/777-08 were not re-read for
+ * this comment. Nothing is measured on family C (AX23 v2).
  */
 &gmac1 {
 	status = "okay";
