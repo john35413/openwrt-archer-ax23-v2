@@ -122,7 +122,7 @@ Recovery note: HTTP recovery returns the unit to stock. Going back to Slot 1 wit
 
 ## 8. Tests (clean clone, WSL)
 
-`tests/host`: 270 run, 1 skipped, OK. `ax23-boot-paths` 11, under dash and BusyBox ash. Stage capture 49, both shells. NAND checker 6 tests. `nss-wifi-experiment.test.sh` 100/100. Init fallback 0 failures. `ax23-pbuf.test.sh` 52 PASS in each shell. The other nss-tools Python tests and the `wifi-nss-ref-b` tests pass. Not run: `nss-status.test.sh` (F10, its `qca-ppe-nss` source is not in this repository), QEMU, any firmware build, any hardware. There is no family C hardware validation of this work.
+`tests/host`: 270 run, 1 skipped, OK. `ax23-boot-paths` 11, under dash and BusyBox ash. Stage capture 49, both shells. NAND checker 6 tests. `nss-wifi-experiment.test.sh` 100/100. Init fallback 0 failures. `ax23-pbuf.test.sh` 52 PASS in each shell. The other nss-tools Python tests pass. **Corrected 23 December:** an earlier version said that all `wifi-nss-ref-b` tests pass. Four of them (`fw-mbn-links`, `switch-pkg-staging`, `ramtest-config`, `ramtest-safety`) had stopped at a missing input, and the runner lost their exit status. See `AX23-DEC23-PRODUCTION-HARDENING.md`, section 7. Not run: `nss-status.test.sh` (F10, its `qca-ppe-nss` source is not in this repository), QEMU, any firmware build, any hardware. There is no family C hardware validation of this work.
 
 ## 9. Missing inputs
 
