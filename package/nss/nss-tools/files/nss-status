@@ -72,6 +72,9 @@ if [ -r "$DRV/n2h" ]; then
 	a=$(n2h_sum); sleep 1; b=$(n2h_sum)
 	heartbeat=$((b - a))
 fi
+# Packets the firmware dropped because the host did not drain a host-bound queue.
+# softnet_stat never sees them.
+n2h_drops=$(awk '$1 ~ /^n2h_rx_queue\[[0-9]+\]_drops$/ {s += $3} END {print s + 0}' "$DRV/n2h" 2>/dev/null)
 
 # "Core N:" then a Min/Avg/Max percent line; keep the Avg column per core.
 core_loads=$(awk '/^Core [0-9]+:/ {c=$2; sub(":","",c)}
@@ -424,7 +427,7 @@ if [ "$JSON" = 1 ]; then
 
 	cat <<-EOF
 	{"state":"$state","fw_version":"$fw_version","fw_mask":"$fw_mask","glue":"$GLUE_KIND",
-	"heartbeat_pps":$heartbeat,"cores":$cjson,"ports":$pjson,"dsa_nodes":$dnjson,"dsa_ports":$djson,
+	"heartbeat_pps":$heartbeat,"n2h_drops":${n2h_drops:-0},"cores":$cjson,"ports":$pjson,"dsa_nodes":$dnjson,"dsa_ports":$djson,
 	"ecm":{"loaded":$ecm_loaded,"ipv4_accel":$ecm_v4,"ipv6_accel":$ecm_v6,"multicast_accel":$ecm_mc},
 	"modules":{"bridge_mgr":$bridge_mgr,"pppoe":$pppoe_mgr},
 	"wifi_offload":$wifi_offload,"wifi_runtime_evidence":"$wifi_runtime_evidence","wifili":$wjson,
@@ -577,6 +580,8 @@ fi
 
 echo "NSS offload status: $state"
 echo "  firmware:    $fw_version (fw_mask $fw_mask, heartbeat ${heartbeat} pkts/s)"
+[ "${n2h_drops:-0}" -gt 0 ] &&
+	echo "  host queues: $n2h_drops packets dropped since boot because the CPU fell behind"
 if [ -n "$core_loads" ]; then
 	echo -n "  NSS cores:  "
 	for c in $core_loads; do echo -n " core${c%%:*} ${c##*:}% avg"; done

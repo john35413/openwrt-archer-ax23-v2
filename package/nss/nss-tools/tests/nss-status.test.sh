@@ -213,6 +213,14 @@ check 'heartbeat: reported as the per-second delta' \
 	1000 "$(json_num "$moving" heartbeat_pps)"
 printf '\tn2h_rx_pkts = 5000\n' > "$drv/n2h"
 
+check 'n2h drops: zero when the driver prints none' 0 "$(json_num "$moving" n2h_drops)"
+check 'n2h drops: no text line without drops' 0 "$(run | grep -c 'host queues:' || true)"
+# Every queue of every core counts; n2h_queue_drops and rx_pkts do not.
+printf '\tn2h_rx_pkts = 5000 common\n\tn2h_rx_queue[0]_drops = 8426 drop\n\tn2h_rx_queue[1]_drops = 4 drop\n\tn2h_queue_drops = 77 drop\n' > "$drv/n2h"
+check 'n2h drops: summed over the host queues' 8430 "$(json_num "$(run -j)" n2h_drops)"
+check 'n2h drops: shown in the text output' 1 "$(run | grep -c 'host queues: 8430 packets')"
+printf '\tn2h_rx_pkts = 5000\n' > "$drv/n2h"
+
 echo 0x0 > "$glue/fw_mask"
 check 'state: no armed port is host mode' \
 	'"host"' "$(json_num "$(run -j)" state)"
