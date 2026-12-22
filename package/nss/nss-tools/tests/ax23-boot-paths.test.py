@@ -29,6 +29,8 @@ uci() {
 	nss.general.wifi_offload) v=$T_OFFLOAD ;;
 	nss.general.wifi_activation) v=$T_ACTIVATION ;;
 	nss.general.enabled) v=$T_ENABLED ;;
+	network.globals.packet_steering) v=$T_STEER ;;
+	'firewall.@defaults[0].flow_offloading') v=$T_FLOW ;;
 	*) v='' ;;
 	esac
 	[ -n "$v" ] && echo "$v"
@@ -88,6 +90,7 @@ class BootPaths(unittest.TestCase):
             env = dict(os.environ, CALLS=str(calls), T_BOARD=board, T_TOPOLOGY=t.get("topology", "dsa"),
                        T_AUTOLOAD=t.get("autoload", ""), T_OFFLOAD=t.get("offload", "0"),
                        T_ACTIVATION=t.get("activation", ""), T_ENABLED=t.get("enabled", "1"),
+                       T_STEER=t.get("steer", ""), T_FLOW=t.get("flow", ""),
                        T_NOMOD=t.get("nomod", ""), T_ARM_FAILS="1" if t.get("arm_fails") else "")
             (root / "s.sh").write_text(text)
             r = subprocess.run(SHELL + [str(root / "s.sh")], text=True, capture_output=True, env=env, timeout=30)
@@ -197,6 +200,12 @@ class BootPaths(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(calls, r"\Alog [^\n]*did not last 120 s[^\n]*\n\Z")  # one log line, no other action
         self.assertEqual(self.count, "3")
+
+    def test_disabled_nss_reports_the_missing_host_acceleration(self):
+        told = lambda **t: "host path is slow" in self.service(conduit=True, **t)[1]
+        self.assertTrue(told(enabled="0", steer="0", flow="0"))
+        self.assertFalse(told(enabled="0", steer="2", flow="1"))
+        self.assertFalse(told(enabled="1", steer="0", flow="0"))
 
     @guard
     def test_guard_counts_boots_not_service_restarts(self):

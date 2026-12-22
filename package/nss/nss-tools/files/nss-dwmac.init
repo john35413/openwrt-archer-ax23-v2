@@ -344,6 +344,11 @@ start_service() {
 
 	if [ "$(uci -q get nss.general.enabled)" = "0" ]; then
 		logger -t nss "NSS bring-up disabled via uci (nss.general.enabled=0), staying on the host stack"
+		# 98-nss-offload turned both off for ECM; nothing turns them on again.
+		if [ "$(uci -q get network.globals.packet_steering)" = 0 ] &&
+		   [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 0 ]; then
+			logger -p user.warn -t nss "packet steering and flow offloading are still off from NSS mode, so the host path is slow; run '/etc/init.d/nss stop' for the commands"
+		fi
 		wifi_load 0
 		return 0
 	fi
@@ -500,4 +505,7 @@ start_service() {
 stop_service() {
 	echo "The NSS plane cannot be detached at runtime; reboot to return to the host stack."
 	echo "To keep it off across reboots: uci set nss.general.enabled='0'; uci commit nss"
+	echo "The host stack also needs its own acceleration back:"
+	echo "  uci set network.globals.packet_steering='2'; uci set firewall.@defaults[0].flow_offloading='1'; uci commit"
+	echo "Set both to '0' again before you turn NSS back on."
 }
