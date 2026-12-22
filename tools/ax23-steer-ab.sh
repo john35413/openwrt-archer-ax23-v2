@@ -279,8 +279,10 @@ drift() {
 # One awk process per second reads every counter, so the sampling cost is the
 # same in every phase.
 sample() { # epoch phase
-	nets=; vmstat=
+	nets=; vmstat=; n2h=
 	[ -r "$PROC/vmstat" ] && vmstat=$PROC/vmstat
+	n2h=$SYS/kernel/debug/qca-nss-drv/stats/n2h
+	[ -r "$n2h" ] || n2h=
 	for d in "$SYS"/class/net/*; do
 		n=${d##*/}
 		case "$n" in lo) continue ;; esac
@@ -295,8 +297,9 @@ sample() { # epoch phase
 	FILENAME ~ /softnet_stat$/ { printf "%s %s softnet %d %s %s %s %s\n", t, ph, FNR - 1, $1, $2, $3, $10; next }
 	FILENAME ~ /meminfo$/ && $1 ~ /^(MemFree|MemAvailable|Slab|SUnreclaim|Percpu|AnonPages):$/ { sub(":", "", $1); printf "%s %s mem %s %s\n", t, ph, $1, $2; next }
 	FILENAME ~ /vmstat$/ && $1 ~ /^(nr_free_pages|allocstall_normal|allocstall_movable|pgscan_kswapd|pgsteal_kswapd|compact_stall|kswapd_low_wmark_hit_quickly)$/ { printf "%s %s vmstat %s %s\n", t, ph, $1, $2; next }
+	FILENAME ~ /stats\/n2h$/ && $1 ~ /^n2h_rx_queue\[[0-9]+\]_drops$/ { gsub(/[^0-9]/, " ", $1); split($1, q, " "); printf "%s %s n2hdrop %s %s\n", t, ph, q[2], $3; next }
 	FILENAME ~ /statistics/ { n = split(FILENAME, p, "/"); printf "%s %s net %s %s %s\n", t, ph, p[n - 2], p[n], $1; next }
-	' "$PROC/stat" "$PROC/softirqs" "$PROC/interrupts" "$PROC/net/softnet_stat" "$PROC/meminfo" $vmstat $nets
+	' "$PROC/stat" "$PROC/softirqs" "$PROC/interrupts" "$PROC/net/softnet_stat" "$PROC/meminfo" $vmstat $n2h $nets
 }
 
 mem_available() { awk '$1 == "MemAvailable:" { print $2 }' "$PROC/meminfo"; }

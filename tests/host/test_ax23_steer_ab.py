@@ -78,6 +78,10 @@ class Fake:
             for c in ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped"):
                 self.put(self.sys / "class" / "net" / dev / "statistics" / c, "0\n")
         self.put(self.sys / "class" / "net" / "lo" / "statistics" / "rx_bytes", "0\n")
+        self.n2h = self.sys / "kernel" / "debug" / "qca-nss-drv" / "stats" / "n2h"
+        self.put(self.n2h, "\tn2h_rx_pkts                       = 2577365         common\n"
+                 "\tn2h_rx_queue[0]_drops             = 100             drop\n"
+                 "\tn2h_rx_queue[1]_drops             = 0               drop\n")
         self.uci = self.script("uci", f"""#!/bin/sh
 [ "$1" = -q ] && shift
 [ "$1" = get ] || exit 1
@@ -89,6 +93,7 @@ printf '%s\\n' "$v"
         self.clock = self.script("clock", f"""#!/bin/sh
 t=$(cat "{self.counter}"); t=$((t + 1)); echo "$t" > "{self.counter}"
 b=$(cat "{self.sys}/class/net/phy1-ap0/statistics/tx_bytes"); echo $((b + 15000000)) > "{self.sys}/class/net/phy1-ap0/statistics/tx_bytes"
+d=$(sed -n 's/.*queue.0._drops *= *\\([0-9]*\\).*/\\1/p' "{self.n2h}"); sed -i "s/= $d  /= $((d + 5))  /" "{self.n2h}"
 echo "$t"
 """)
         self.sleep = self.script("sleep", "#!/bin/sh\nexit 0\n")
@@ -170,13 +175,14 @@ class SteerAbTest(unittest.TestCase):
                 self.assertEqual([p.split()[0] for p in phases if p], ["A0.1", "R1.1", "I1.1", "A1.1"])
                 self.assertTrue(all(p.endswith("1 done") for p in phases if p))
                 samples = (self.out / "samples.txt").read_text()
-                for kind in (" stat cpu0 ", " softirq NET_RX ", " irq 79 ", " softnet 1 ", " mem MemAvailable ", " net phy1-ap0 tx_bytes "):
+                for kind in (" stat cpu0 ", " softirq NET_RX ", " irq 79 ", " softnet 1 ", " mem MemAvailable ", " net phy1-ap0 tx_bytes ", " n2hdrop 0 "):
                     self.assertIn(kind, samples)
                 self.assertNotIn(" net lo ", samples)
                 rep = subprocess.run([sys.executable, str(REPORT), str(self.out)], capture_output=True, text=True)
                 self.assertEqual(rep.returncode, 0, rep.stderr)
                 data = json.loads((self.out / "report.json").read_text())
                 self.assertEqual(data["phases"]["R1.1"]["metrics"]["net"]["phy1-ap0"]["tx_mbps"], 120.0)
+                self.assertEqual(data["phases"]["R1.1"]["metrics"]["n2h_dropped"], {"0": 15, "1": 0})
                 self.tearDown()
 
     def test_nss_irq_is_refused(self):
@@ -358,8 +364,8 @@ class ReportVerdictTest(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
-    def phase(self, valid, goodputs, p95=10.0, drops=0):
-        return {"valid": valid, "metrics": {"softnet_dropped_total": drops},
+    def phase(self, valid, goodputs, p95=10.0, drops=0, n2h=0):
+        return {"valid": valid, "metrics": {"softnet_dropped_total": drops, "n2h_dropped": {"0": n2h}},
                 "client": [{"goodput_mbps": g, "loaded_p95_ms": p95} for g in goodputs]}
 
     def test_verdicts(self):
@@ -375,6 +381,8 @@ class ReportVerdictTest(unittest.TestCase):
         self.assertTrue(mod.verdicts(few, "A")["R1"].startswith("inconclusive (fewer than 3"))
         drops = dict(base, **{f"R1.{i}": self.phase(True, [150], drops=50) for i in range(1, 4)})
         self.assertTrue(mod.verdicts(drops, "A")["R1"].startswith("inconclusive (goodput up, but"))
+        n2h = dict(base, **{f"R1.{i}": self.phase(True, [150], n2h=50) for i in range(1, 4)})
+        self.assertTrue(mod.verdicts(n2h, "A")["R1"].startswith("inconclusive (goodput up, but"))
         latency = dict(base, **{f"R1.{i}": self.phase(True, [150], p95=40.0) for i in range(1, 4)})
         self.assertTrue(mod.verdicts(latency, "A")["R1"].startswith("inconclusive (goodput up, but"))
         invalid = dict(base, **{f"R1.{i}": self.phase(False, [150]) for i in range(1, 4)})

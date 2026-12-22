@@ -85,6 +85,20 @@ The run aborts and restores if MemAvailable drops below `--min-avail-kb` (defaul
 4. Copy `/tmp/ab-out` back, then run the report.
 5. Check `final.diff`: it must be empty. `status` must report no active run.
 
+## 5a. What the 15 December captures say about the target (2026-12-22)
+Family D, NSS armed, Wi-Fi on the host (`outputs/dec15-r1-reporter/snapshots/off`), counters over each before/after window:
+
+| run | N2H queue 0 drops | share of WAN RX | softirq CPU0 / CPU1 |
+|---|---|---|---|
+| 5 GHz 1 / 2 / 3 | 1778 / 4047 / 2321 | 1.15 / 2.50 / 1.44 % | 14.7 / 18.0, 15.5 / 14.9, 15.9 / 16.3 s |
+| 2.4 GHz 1 / 2 / 3 | 2353 / 0 / 248 | 1.43 / 0 / 0.16 % | 4.7 / 29.3, 1.6 / 23.5, 2.0 / 26.5 s |
+
+With Wi-Fi NSS on, all six runs show 0 drops. The firmware drops these packets because the host does not drain the queue; they never appear in `softnet_stat`. The harness therefore samples `n2h_rx_queue[N]_drops` every second, and the report counts them with the softnet drops.
+
+Both CPUs carry load in the 5 GHz runs, so RPS to CPU1 (R1, R2) is not a certain gain. The captures do not say which part of the downlink is expensive. Two runtime checks separate the parts; both are operator steps, not harness directives:
+- **No Wi-Fi:** iperf3 from a WAN-side host to the router itself. A similar ceiling with N2H drops points at the N2H receive path.
+- **No ECM:** `echo 1 > /sys/kernel/debug/ecm/front_end_ipv4_stop`, then `echo 1 > /sys/kernel/debug/ecm/ecm_db/defunct_all`, repeat WAN → 5 GHz, then write 0 to `front_end_ipv4_stop`. Wired flows use the host meanwhile. A clear gain means that ECM's per-packet work on flows it cannot accelerate matters.
+
 ## 6. Tests
 - `tests/host/test_ax23_steer_ab.py`: 19 tests, each run under dash, busybox sh and bash `--posix`, against a fake `/proc` and `/sys`, a fake `uci` and a stub clock.
 - **Coverage:**
