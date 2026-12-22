@@ -199,6 +199,23 @@ class BootPaths(unittest.TestCase):
         self.assertEqual(self.count, "3")
 
     @guard
+    def test_guard_counts_boots_not_service_restarts(self):
+        body = INIT.read_text(encoding="utf-8") + "\nstart_service\n" * 5
+        _, calls = self.run_script(body, conduit=True, autoload="0")
+        self.assertEqual(self.count, "1")
+        # stop kills the 120 s timer, so every start has to arm it again
+        self.assertEqual(calls.count("sleep 120; rm -f"), 5)
+        self.assertEqual(calls.count("param command /usr/sbin/nss-dwmac-up"), 5)
+
+    @guard
+    def test_guard_forgets_an_orderly_shutdown(self):
+        init = INIT.read_text(encoding="utf-8")
+        self.assertRegex(init, r"(?m)^STOP=\d+$")  # without STOP no K link, so procd never calls it
+        r, _ = self.run_script(init + "\nstart_service\nshutdown\n", conduit=True, autoload="0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(self.count)
+
+    @guard
     def test_guard_is_ax23_only(self):
         _, calls = self.service(board="linksys,mx6200", attempts="3")
         self.assertIn("nss-dwmac-up", calls)
