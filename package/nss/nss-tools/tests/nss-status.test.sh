@@ -16,7 +16,8 @@ set -euo pipefail
 
 here="$(cd -- "$(dirname -- "$0")" && pwd)"
 files="$here/../files"
-glue_src="$here/../../../kernel/qca-ppe-nss/src/qca_ppe_nss.c"
+# This tree has no qca-ppe-nss: point PPE_GLUE_SRC at the driver of the pinned dependency.
+glue_src="${PPE_GLUE_SRC:-$here/../../../kernel/qca-ppe-nss/src/qca_ppe_nss.c}"
 
 fail=0
 check() { # check <name> <want> <got>
