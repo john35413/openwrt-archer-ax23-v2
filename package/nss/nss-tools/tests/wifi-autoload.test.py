@@ -39,6 +39,7 @@ class WifiAutoloadTests(unittest.TestCase):
                     start = source.index("start_service() {")
                     body = source[start:source.index("\n}\n\nstop_service", start) + 2]
                     stubs = (
+                        "takeover_guard() { :; }\n"
                         "switch_to_trunk() { echo switch_to_trunk >> \"$CALL_LOG\"; return 1; }\n"
                         "switch_to_8021q() { echo switch_to_8021q >> \"$CALL_LOG\"; return 1; }\n"
                         "wifi_load() { echo wifi_load:$1 >> \"$CALL_LOG\"; return 0; }\n"

@@ -29,6 +29,7 @@ class TaggerGuardTest(unittest.TestCase):
     def run_case(self, tagger_status):
         shell = ("uci() { echo dsa; }\n"
                  "logger() { :; }\n"
+                 "takeover_guard() { :; }\n"
                  "wifi_load() { echo HOST; }\n"
                  f"switch_to_8021q() {{ return {tagger_status}; }}\n"
                  "switch_to_trunk() { return 0; }\n"

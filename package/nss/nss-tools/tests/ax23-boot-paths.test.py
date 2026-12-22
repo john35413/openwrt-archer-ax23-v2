@@ -141,6 +141,28 @@ class BootPaths(unittest.TestCase):
         _, calls = self.up_until_firmware_check(conduit=True, autoload="0", offload="0")
         self.assertNoWifi(calls)
 
+    # --- reset-loop guard ---
+    def test_guard_records_the_start_before_touching_the_switch(self):
+        _, calls = self.service(conduit=True, autoload="0")
+        self.assertEqual(self.count, "1")
+        self.assertLess(calls.index("sync"), calls.index("insmod"))
+        self.assertRegex(calls, r"param command /bin/sh -c sleep 120; rm -f \S*/etc/nss/takeover-attempts; sync")
+
+    def test_guard_stops_after_three_starts_that_did_not_last(self):
+        for n in ("1", "2", "junk", ""):
+            with self.subTest(attempts=n):
+                _, calls = self.service(conduit=True, attempts=n)
+                self.assertIn("nss-dwmac-up", calls)
+        r, calls = self.service(conduit=True, attempts="3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(calls, r"\Alog [^\n]*did not last 120 s[^\n]*\n\Z")  # one log line, no other action
+        self.assertEqual(self.count, "3")
+
+    def test_guard_is_ax23_only(self):
+        _, calls = self.service(board="linksys,mx6200", attempts="3")
+        self.assertIn("nss-dwmac-up", calls)
+        self.assertEqual(self.count, "3")
+
 
 if __name__ == "__main__":
     unittest.main()
