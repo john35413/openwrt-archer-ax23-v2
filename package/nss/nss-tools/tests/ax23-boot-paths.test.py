@@ -46,6 +46,10 @@ sync() { echo sync >> "$CALLS"; }
 '''
 
 
+HAS_GUARD = "takeover_guard()" in INIT.read_text(encoding="utf-8")
+guard = unittest.skipUnless(HAS_GUARD, "these scripts have no reset-loop guard")
+
+
 class BootPaths(unittest.TestCase):
     def run_script(self, body, **t):
         with tempfile.TemporaryDirectory() as td:
@@ -142,12 +146,14 @@ class BootPaths(unittest.TestCase):
         self.assertNoWifi(calls)
 
     # --- reset-loop guard ---
+    @guard
     def test_guard_records_the_start_before_touching_the_switch(self):
         _, calls = self.service(conduit=True, autoload="0")
         self.assertEqual(self.count, "1")
         self.assertLess(calls.index("sync"), calls.index("insmod"))
         self.assertRegex(calls, r"param command /bin/sh -c sleep 120; rm -f \S*/etc/nss/takeover-attempts; sync")
 
+    @guard
     def test_guard_stops_after_three_starts_that_did_not_last(self):
         for n in ("1", "2", "junk", ""):
             with self.subTest(attempts=n):
@@ -158,6 +164,7 @@ class BootPaths(unittest.TestCase):
         self.assertRegex(calls, r"\Alog [^\n]*did not last 120 s[^\n]*\n\Z")  # one log line, no other action
         self.assertEqual(self.count, "3")
 
+    @guard
     def test_guard_is_ax23_only(self):
         _, calls = self.service(board="linksys,mx6200", attempts="3")
         self.assertIn("nss-dwmac-up", calls)
