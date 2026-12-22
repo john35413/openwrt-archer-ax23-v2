@@ -9,6 +9,7 @@ Subcommands (all read files only, never contact a router):
   memdelta LOG          meminfo deltas between dumps of a console log, unclassified remainder
   r1compare OFF ON      ramtest-3 R1 OFF/ON evidence dirs: throughput, latency, memory, CPU, stability
   bench DIR             median/range/outliers of ax23-ab-client.py summaries
+  compare DIR A B C     candidate B against baseline A with the pre-registered gates; C = wired ceiling in Mbit/s
   offload BEFORE AFTER  counter deltas between two `ax23-validate.sh E` snapshots
   r1telemetry BEFORE AFTER schema-aware R1 raw telemetry comparison (INCONCLUSIVE)
   report DIR            Markdown report over every *.txt/*.csv/*.log in DIR
@@ -309,6 +310,62 @@ def cmd_bench(args):
               f"{v[0]:.1f}-{v[-1]:.1f} | {', '.join(f'{x:.1f}' for x in outl) or 'none'} | "
               f"{statistics.median(lat) if lat else 'n/a'} | {max(loss) if loss else 'n/a'} |")
     return rc
+
+
+def _compare_runs(directory, variant):
+    out = {}
+    for f in sorted(Path(directory).glob("*-summary.json")):
+        d = json.loads(f.read_text())
+        p = d.get("parameters", {})
+        if p.get("variant") == variant and d.get("iperf_exit") == 0 and not d.get("iperf_error"):
+            key = (p.get("path"), p.get("streams"), bool(p.get("reverse")), p.get("udp_bps"), p.get("length"))
+            out.setdefault(key, {})[p.get("run")] = d
+    return out
+
+
+def compare_verdict(base, cand, ceiling):
+    """Candidate GO gate of AX23-DEC15-OPTIMIZATION-PLAN.md. base/cand: {run: summary}."""
+    runs = sorted(set(base) & set(cand), key=str)
+    if len(runs) < 3:
+        return "INCONCLUSIVE", f"{len(runs)} paired repetitions, 3 needed", {}
+    pairs = [(base[r], cand[r]) for r in runs]
+    if any(not d.get("second_goodput_mbps") for p in pairs for d in p):
+        return "INCONCLUSIVE", "one-second receiver goodput is missing", {}
+    if any((d.get("loaded_latency") or {}).get("p95_ms") is None for p in pairs for d in p):
+        return "INCONCLUSIVE", "loaded RTT is missing", {}
+    p10 = lambda v: sorted(v)[max(0, (len(v) * 10 + 99) // 100 - 1)]
+    low = lambda v: 100 * sum(x < 0.8 * ceiling for x in v) / len(v)
+    sec = lambda side: [x for p in pairs for x in p[side]["second_goodput_mbps"]]
+    m = {name: {"median": statistics.median(sec(i)), "p10": p10(sec(i)), "low_pct": low(sec(i)),
+                "rtt_p95": statistics.median(p[i]["loaded_latency"]["p95_ms"] for p in pairs)}
+         for i, name in enumerate(("base", "cand"))}
+    b, c = m["base"], m["cand"]
+    if c["median"] < 0.95 * b["median"]:
+        return "NO-GO", "median goodput regresses by more than 5 %", m
+    if c["rtt_p95"] > b["rtt_p95"] + max(0.1 * b["rtt_p95"], 5):
+        return "NO-GO", "loaded RTT p95 regresses by more than 10 % or 5 ms", m
+    each = lambda f, up: all((f(y["second_goodput_mbps"]) > f(x["second_goodput_mbps"])) if up else
+                             (f(y["second_goodput_mbps"]) < f(x["second_goodput_mbps"])) for x, y in pairs)
+    if c["p10"] >= 1.1 * b["p10"] and b["low_pct"] and c["low_pct"] <= b["low_pct"] / 2 and each(p10, True):
+        return "GO", "p10 at least 10 % higher and low seconds at least halved in every pair's direction", m
+    if b["low_pct"] - c["low_pct"] >= 10 and c["p10"] >= b["p10"] and each(low, False):
+        return "GO", "at least 10 points more time at or above 80 % of C", m
+    return "NO-GO", "no pre-registered improvement in all pairs", m
+
+
+def cmd_compare(args):
+    directory, a, b, ceiling = args[0], args[1], args[2], float(args[3])
+    base, cand = _compare_runs(directory, a), _compare_runs(directory, b)
+    print(f"| path | streams | dir | udp | verdict | reason | {a} median/p10/low%/RTT p95 | {b} median/p10/low%/RTT p95 |")
+    print("|---|---|---|---|---|---|---|---|")
+    verdicts = []
+    for key in sorted(set(base) | set(cand), key=str):
+        v, why, m = compare_verdict(base.get(key, {}), cand.get(key, {}), ceiling)
+        verdicts.append(v)
+        cell = lambda s: "{median:.1f} / {p10:.1f} / {low_pct:.1f} / {rtt_p95:.1f}".format(**m[s]) if m else "n/a"
+        print(f"| {key[0]} | {key[1]} | {'down' if key[2] else 'up'} | {key[3] or '-'} | {v} | {why} | {cell('base')} | {cell('cand')} |")
+    print("\nGO covers throughput and latency only. Memory, 30 min load and 10 min idle are separate gates.")
+    return 0 if verdicts and set(verdicts) == {"GO"} else 2 if "INCONCLUSIVE" in verdicts or not verdicts else 1
 
 
 # ------------------------------------------------------------------ offload verdict
@@ -781,7 +838,7 @@ def cmd_report(args):
 
 
 def main(argv):
-    cmds = {"uart": (cmd_uart, 1), "qmi": (cmd_qmi, 2), "memory": (cmd_memory, 1), "memtrace": (cmd_memtrace, 1), "memdelta": (cmd_memdelta, 1), "r1compare": (cmd_r1compare, 2), "bench": (cmd_bench, 1),
+    cmds = {"uart": (cmd_uart, 1), "qmi": (cmd_qmi, 2), "memory": (cmd_memory, 1), "memtrace": (cmd_memtrace, 1), "memdelta": (cmd_memdelta, 1), "r1compare": (cmd_r1compare, 2), "bench": (cmd_bench, 1), "compare": (cmd_compare, 4),
             "offload": (cmd_offload, 2), "r1telemetry": (cmd_r1telemetry, 2), "report": (cmd_report, 1),
             "redact": (lambda a: print(redact(Path(a[0]).read_text(errors="replace")), end="") or 0, 1)}
     if len(argv) >= 2 and argv[1] == "memtrace" and len(argv) == 4:

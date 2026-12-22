@@ -9,7 +9,8 @@ Traffic starts only with --confirm-traffic (operator choice). Each condition run
 --reps times (minimum 3) in interleaved order, so a slow drift does not land on a
 single condition. Router snapshots before/after every run are the operator's
 job (ax23-validate.sh E LABEL over UART/SSH); this tool prints where they belong.
-No internet speed tests; endpoints must be controlled iperf3 servers.
+No internet speed tests; endpoints must be controlled iperf3 servers started with
+"iperf3 -s -J" (without -J, uploads have no one-second receiver goodput).
 """
 import argparse
 import itertools
@@ -26,6 +27,9 @@ CONDITIONS = {
     "lan-to-wan-tcp4":   ("wired-lan-to-wan", ["--streams", "4"], ""),
     "wan-to-lan-tcp4":   ("wired-wan-to-lan", ["--streams", "4", "--reverse"], ""),
     "lan-wan-bidir":     ("wired-bidir", ["--streams", "4"], "run lan-to-wan and wan-to-lan clients together with --start-at-epoch"),
+    "wan-to-router-tcp4": ("wan-to-router", ["--streams", "4"], "iperf3 -s on the router: N2H receive path without Wi-Fi or forwarding"),
+    "lan-to-lan-tcp4":   ("wired-lan-to-lan", ["--streams", "4"], "two wired clients: switch only"),
+    "wan-to-lan-udp64":  ("wired-wan-to-lan-udp64", ["--streams", "1", "--reverse", "--udp-bps", "50M", "--length", "64"], "small packets, about 98k packets/s"),
     "2g-local-tcp4":     ("2g-to-lan", ["--streams", "4"], "Wi-Fi client to a wired LAN server (local, not routed)"),
     "2g-local-udp":      ("2g-to-lan-udp", ["--streams", "1", "--udp-bps", "50M"], "controlled UDP load; raise only below measured TCP"),
     "5g-local-tcp4":     ("5g-to-lan", ["--streams", "4"], ""),

@@ -403,6 +403,43 @@ class Report(unittest.TestCase):
         self.assertIn("INSUFFICIENT", r.stdout)
         self.assertEqual(r.returncode, 2)
 
+    def compare(self, base, cand, rtt=(10.0, 10.0), n=3):
+        td = Path(tempfile.mkdtemp())
+        for v, secs, p95 in (("A", base, rtt[0]), ("B", cand, rtt[1])):
+            for i in range(n):
+                (td / f"{v}-{i}-summary.json").write_text(json.dumps({
+                    "iperf_exit": 0, "iperf_error": None, "second_goodput_mbps": secs[i] if secs and isinstance(secs[0], list) else secs,
+                    "loaded_latency": {"p95_ms": p95},
+                    "parameters": {"variant": v, "run": str(i), "path": "wan-to-5g", "streams": 1, "reverse": True, "udp_bps": None}}))
+        r = subprocess.run([sys.executable, str(REPORT), "compare", str(td), "A", "B", "900"], capture_output=True, text=True)
+        return r.returncode, r.stdout
+
+    def test_compare_gates(self):
+        base = [400.0] * 5 + [800.0] * 25          # low seconds: 5 of 30
+        better = [600.0] * 3 + [800.0] * 27         # p10 up 50 %, low seconds only 40 % fewer
+        self.assertEqual(self.compare(base, [500.0] + [800.0] * 29)[0], 0)   # route 1
+        self.assertEqual(self.compare(base, better)[0], 1)
+        self.assertEqual(self.compare(base, base)[0], 1)
+        self.assertIn("RTT", self.compare(base, [500.0] + [800.0] * 29, rtt=(10.0, 15.1))[1])
+        self.assertEqual(self.compare(base, [500.0] + [800.0] * 29, rtt=(10.0, 15.0))[0], 0)  # 5 ms is allowed
+        self.assertIn("median", self.compare(base, [750.0] * 30)[1])
+        mixed = [[500.0] + [800.0] * 29] * 2 + [base]                        # one pair shows no change
+        self.assertEqual(self.compare(base, mixed)[0], 1)
+        self.assertEqual(self.compare(base, better, n=2)[0], 2)
+        self.assertEqual(self.compare(None, better)[0], 2)
+
+    def test_client_uses_receiver_intervals(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("abc", REPO / "tools/ax23-ab-client.py")
+        client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(client)
+        iv = lambda mbps: {"intervals": [{"sum": {"seconds": 1.0, "bits_per_second": mbps * 1e6}},
+                                         {"sum": {"seconds": 0.01, "bits_per_second": 1.0}}]}
+        data = dict(iv(900), server_output_json=iv(300))
+        self.assertEqual(client.second_goodput(data, False), [300.0])  # sender rate must not leak in
+        self.assertEqual(client.second_goodput(data, True), [900.0])
+        self.assertIsNone(client.second_goodput(iv(900), False))
+
     SNAP = ("### NSS / ECM\n[/sys/kernel/debug/ecm/ecm_nss_ipv4/accelerated_count]\n{ecm}\n"
             "[/sys/kernel/debug/qca-nss-drv/stats/wifili]\nrx_pkts = {w}\ntx_pkts = {w}\n"
             "### x\nphy1-ap0 linux_tx_packets={h} linux_rx_packets={h}\n")

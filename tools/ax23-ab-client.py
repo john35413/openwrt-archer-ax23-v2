@@ -32,9 +32,16 @@ def latency(text):
                 abs(a - b) for a, b in zip(in_order, in_order[1:])) if len(in_order) > 1 else None}
 
 
+def second_goodput(data, reverse):
+    """One-second receiver goodput in Mbit/s, or None when only sender intervals exist."""
+    source = data if reverse else data.get("server_output_json") or {}
+    return [round(i["sum"]["bits_per_second"] / 1e6, 3) for i in source.get("intervals", [])
+            if i.get("sum", {}).get("seconds", 0) > 0.5] or None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", required=True, help="iperf3 server across the routed path")
+    parser.add_argument("--server", required=True, help="iperf3 server across the routed path, started with: iperf3 -s -J")
     parser.add_argument("--port", type=int, default=5201,
                         help="iperf3 port; use separate server ports for simultaneous clients")
     parser.add_argument("--latency-target", help="ping target; defaults to server")
@@ -46,6 +53,7 @@ def main():
     parser.add_argument("--streams", type=int, default=4)
     parser.add_argument("--reverse", action="store_true", help="server sends to client")
     parser.add_argument("--udp-bps", help="optional UDP offered rate, e.g. 100M")
+    parser.add_argument("--length", type=int, help="optional iperf3 -l payload bytes, e.g. 64 for small UDP packets")
     parser.add_argument("--start-at-epoch", type=float,
                         help="optional common UTC epoch for synchronized multi-client runs")
     parser.add_argument("--dry-run", action="store_true")
@@ -57,10 +65,13 @@ def main():
     loaded_cmd = ["ping", "-n", "-D", "-i", "0.2", "-w", str(args.seconds + 2), ping_target]
     iperf_cmd = ["iperf3", "-c", args.server, "-p", str(args.port), "-J", "-t", str(args.seconds),
                  "-P", str(args.streams)]
-    if args.reverse:
-        iperf_cmd.append("-R")
+    # Forward runs need the server's intervals: the client only sees what it sent.
+    # iperf3 returns them as JSON only when the server runs with -J too.
+    iperf_cmd.append("-R" if args.reverse else "--get-server-output")
     if args.udp_bps:
         iperf_cmd.extend(["-u", "-b", args.udp_bps])
+    if args.length:
+        iperf_cmd.extend(["-l", str(args.length)])
     if args.dry_run:
         print(json.dumps({"idle_ping": idle_cmd, "loaded_ping": loaded_cmd,
                           "throughput": iperf_cmd}, indent=2))
@@ -94,6 +105,9 @@ def main():
         end = data["end"]
         receiver = end.get("sum_received") or end.get("sum") or {}
         results["receiver_goodput_mbps"] = receiver.get("bits_per_second", 0) / 1e6
+        results["second_goodput_mbps"] = second_goodput(data, args.reverse)
+        if results["second_goodput_mbps"] is None:
+            print("WARNING: no one-second receiver goodput; start the server with: iperf3 -s -J", file=sys.stderr)
         results["tcp_retransmits"] = end.get("sum_sent", {}).get("retransmits")
         results["udp_jitter_ms"] = receiver.get("jitter_ms")
         results["udp_lost_packets"] = receiver.get("lost_packets")
@@ -105,7 +119,7 @@ def main():
                              "run": args.run, "seconds": args.seconds,
                              "streams": args.streams, "port": args.port,
                              "start_at_epoch": args.start_at_epoch, "reverse": args.reverse,
-                             "udp_bps": args.udp_bps}
+                             "udp_bps": args.udp_bps, "length": args.length}
     (args.output / f"{stem}-summary.json").write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))
     return 0 if throughput.returncode == 0 and not results.get("iperf_error") else 1
