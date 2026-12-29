@@ -2,17 +2,13 @@
 
 Hi Sply,
 
-Thanks for the NAND test2 and the OEM clarification. I independently checked the published sysupgrade digest and packaged scripts. The original test2 checker passes, the two DTBs are identical, and the MediaTek autoload removal explains the relevant package change. The packaged watchdog also passed 12 isolated ARP namespace cases with reboot and environment writes stubbed.
+Thanks for the NAND test2 work and the corrected OEM Q6 documentation. I checked the published digest and packaged scripts. The original checker passes, while a stricter local checker remains incomplete on the two board-input provenance hashes. The selected payloads differ from the signed EU 1.1.2 templates by 25 and 93 bytes. Could you confirm the input-to-release hash match and the non-sensitive source/packing record? No ART or raw board files are needed.
 
-I found and locally fixed a checker false-positive path where a first-boot script could commit values and then fail. This is a host-tool correction only. The PAGE_POOL symbol names remain in the kernel; RELAY's observed consumer disappeared with mt7915e. The exact resolved kernel config is not embedded, so I cannot certify the entire configuration.
+I committed two host checker fixes and a separate optional watchdog freshness correction locally. The watchdog change passed 12 isolated ARP cases after correcting an initial reconnect failure. The full host suite passed 315/315, with no skips. These changes are absent from test2. A rebuild is only needed to include the watchdog correction or if the existing image cannot meet the test prerequisites.
 
-I also isolated a watchdog correction for failed neighbour deletion and unrelated REACHABLE entries. The initial correction failed the unplug/reconnect case; the revised version passes all 12 isolated ARP cases. The final host suite passed 315 tests. These local changes are absent from test2, and physical rollback remains unverified.
+For now I would hold the family-C NAND test until the exact slot, effective radio-disabled configuration and a recovery path for early resets are independently established. Your earlier HTTP recovery and A/B results are useful evidence, but the test2 watchdog can still falsely confirm a stale neighbour and cannot recover an early reset. Once the gates are met, a supervised wired-only test with a communicating wired client and routed traffic counters is the next step. Please keep host Wi-Fi separate until board provenance and own-unit calibration are verified. Wi-Fi NSS on family C remains unqualified.
 
-I verified the EU 1.1.2 signature and inspected mp02.1. The v1 fields are PCIe index, length, user-PD ID and reset GPIO. The internal radio is absent from that boot-args list. The stock and OpenWrt memory maps differ, and I recommend no carveout changes.
-
-The packaged board containers are structurally valid, but the selected payloads differ from the signed OEM templates. Could you confirm the trusted build-input hashes or derivation? Runtime ART calibration remains device-specific. The strengthened local checker requires independent board-input hashes.
-
-Family C wired-only testing is conditional on your recovery prerequisites and a communicating LAN client. Real rollback and early boot remain unverified. Wi-Fi NSS on family C stays NO-GO. The next useful evidence is a supervised boot and routed wired benchmarks with counter deltas; host Wi-Fi should be tested separately.
+The stock Q6 layout differs from the port, and the corrected boot-args interpretation does not justify changing carveouts. No physical rollback or new throughput result was established in this review.
 
 Best,
 Giannis
