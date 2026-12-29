@@ -6,6 +6,8 @@ Thanks for the NAND test2 and the OEM clarification. I independently checked the
 
 I found and locally fixed a checker false-positive path where a first-boot script could commit values and then fail. This is a host-tool correction only. The PAGE_POOL symbol names remain in the kernel; RELAY's observed consumer disappeared with mt7915e. The exact resolved kernel config is not embedded, so I cannot certify the entire configuration.
 
+I also isolated a watchdog correction for failed neighbour deletion and unrelated REACHABLE entries. The initial correction failed the unplug/reconnect case; the revised version passes all 12 isolated ARP cases. The final host suite passed 315 tests. These local changes are absent from test2, and physical rollback remains unverified.
+
 I verified the EU 1.1.2 signature and inspected mp02.1. The v1 fields are PCIe index, length, user-PD ID and reset GPIO. The internal radio is absent from that boot-args list. The stock and OpenWrt memory maps differ, and I recommend no carveout changes.
 
 The packaged board containers are structurally valid, but the selected payloads differ from the signed OEM templates. Could you confirm the trusted build-input hashes or derivation? Runtime ART calibration remains device-specific. The strengthened local checker requires independent board-input hashes.
