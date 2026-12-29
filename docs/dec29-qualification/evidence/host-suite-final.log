@@ -1,0 +1,10 @@
+.......................................................................................................<validation-tree>/tests/host/test_ax23_nss_n2h_buf_pool.py:195: ResourceWarning: unclosed file <_io.BufferedReader name='<validation-tree>/research/wifi-nss-ref-b/nss-drv-ports/0999-ax23-nss_n2h-fail-closed-extra-pbuf-pool.patch'>
+  subprocess.run(["patch", "-s", "-p1", "-d", str(cls.tmp)], stdin=PATCH.open("rb"), check=True)
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+....................................................................................................................................................................................................................
+----------------------------------------------------------------------
+Ran 315 tests in 40.435s
+
+OK
+
+  TX completion: default 3072 KiB/radio (orders 9+8), FW mode 2 384 KiB/radio (orders 6+5); saved 5.25 MiB for two radios

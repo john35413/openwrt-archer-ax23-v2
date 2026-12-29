@@ -1,0 +1,13 @@
+# Staged hardware qualification
+
+Instructions for an authorized owner. No hardware was accessed in this review. Keep family C AX23 v2 and family D AX21 v5 records separate, and label RAM versus NAND boot explicitly.
+
+1. Before any persistent test, verify exact model, switch family, artifact digest and the owner's known-good recovery image and recovery access. Confirm the inactive-slot and bootloader recovery behavior independently. Keep the existing working slot intact. Stop if recovery is uncertain. Obtain trusted board-input provenance before qualifying radio use. No persistent Wi-Fi NSS test is qualified.
+2. Capture a supervised cold boot with UART where available. Record first boot, reset timing, rootfs mount, switch probe, Q6 root/user PD, NSS firmware readiness and ECM start. A reset before userspace is outside the watchdog's reach. Stop on repeated resets, kernel errors or switch failure.
+3. Keep a working wired IPv4 client attached and communicating during the test-only watchdog window. Check `ax23-confirm-boot --status`, logs and actual reachability. Verify LAN and WAN separately. A local HTTP response alone is insufficient. Stop if the client cannot reach the router or the confirmation is unexpected.
+4. With wired NSS verified, collect `tools/ramtest/ax23-stage-capture.sh` evidence using its documented options. Record effective UCI, module inventory, GMAC ownership, pbuf readback, ECM counters before and after traffic, and available RAM. No acceleration verdict from firmware boot messages alone.
+5. Test routed LAN–WAN both directions at 1/4/8 streams, at least three repetitions each, then simultaneous traffic. Record RTT distribution, loss, retransmissions, CPU/IRQ/softirq, OCM and DDR allocations, switch MIB and WAN discards, PAUSE deltas and memory. Repeat in alternating order against the known-good host baseline.
+6. Only after wired qualification, separately initialize the host Wi-Fi radios using the documented gated procedure. Verify per-unit ART calibration, both bands, PHY rate, RSSI, retries and routing. Do not infer Wi-Fi NSS functionality from host Wi-Fi.
+7. Observe at least 48–72 hours of realistic mixed traffic, memory trends, allocation errors, recovery and cold/warm starts. Stop on unexplained resets, failed recovery, data-path isolation failures or persistent memory decline.
+
+Family C Wi-Fi NSS requires a separately approved volatile experiment with positive RADIO_BUF_CFG acknowledgements, radio-specific NSS counters and attributable ECM rule/byte deltas. Preserve M1 >= 37 MiB and M2 >= 16 MiB diagnostic gates wherever those procedures apply. These are not production headroom guarantees. Do not bypass a failed gate.

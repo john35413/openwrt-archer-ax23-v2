@@ -1,0 +1,16 @@
+test_a_static_arp_entry_is_neither_evidence_nor_deleted (tests.host.test_ax23_boot_watchdog.Watchdog.test_a_static_arp_entry_is_neither_evidence_nor_deleted) ... ok
+test_an_old_reachable_entry_is_not_evidence (tests.host.test_ax23_boot_watchdog.Watchdog.test_an_old_reachable_entry_is_not_evidence) ... ok
+test_control_lan_down_reverts (tests.host.test_ax23_boot_watchdog.Watchdog.test_control_lan_down_reverts) ... ok
+test_control_manual_confirmation_disarms (tests.host.test_ax23_boot_watchdog.Watchdog.test_control_manual_confirmation_disarms) ... ok
+test_control_no_env_config_never_writes_the_environment (tests.host.test_ax23_boot_watchdog.Watchdog.test_control_no_env_config_never_writes_the_environment) ... ok
+test_disappeared_neighbour_can_be_reprobed (tests.host.test_ax23_boot_watchdog.Watchdog.test_disappeared_neighbour_can_be_reprobed) ... ok
+test_failed_neighbour_deletion_cannot_confirm (tests.host.test_ax23_boot_watchdog.Watchdog.test_failed_neighbour_deletion_cannot_confirm) ... ok
+test_healthy_boot_with_a_client_confirms (tests.host.test_ax23_boot_watchdog.Watchdog.test_healthy_boot_with_a_client_confirms) ... ok
+test_local_checks_alone_do_not_confirm (tests.host.test_ax23_boot_watchdog.Watchdog.test_local_checks_alone_do_not_confirm) ... ok
+test_unrelated_reachable_neighbour_cannot_confirm (tests.host.test_ax23_boot_watchdog.Watchdog.test_unrelated_reachable_neighbour_cannot_confirm) ... ok
+test_without_the_option_no_client_is_needed_and_the_log_says_so (tests.host.test_ax23_boot_watchdog.Watchdog.test_without_the_option_no_client_is_needed_and_the_log_says_so) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 2.658s
+
+OK

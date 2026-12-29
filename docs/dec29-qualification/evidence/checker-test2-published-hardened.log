@@ -1,0 +1,62 @@
+PASS image sha256 9e26b15b49bbc93b13ffdc85d2642843ce524df898e2259ead4c99ca0132105c
+PASS tar holds exactly sysupgrade-tplink_archer-ax23-v2/{CONTROL,kernel,root} (found ['sysupgrade-tplink_archer-ax23-v2', 'sysupgrade-tplink_archer-ax23-v2/CONTROL', 'sysupgrade-tplink_archer-ax23-v2/kernel', 'sysupgrade-tplink_archer-ax23-v2/root'])
+PASS CONTROL names the board (b'BOARD=tplink_archer-ax23-v2\n')
+PASS metadata supported_devices is only tplink,archer-ax23-v2 (['tplink,archer-ax23-v2'])
+INFO metadata version {'dist': 'OpenWrt', 'version': 'SNAPSHOT', 'revision': 'r0+37094-98b1185d03', 'target': 'qualcommax/ipq50xx', 'board': 'tplink_archer-ax23-v2'}
+PASS squashfs root unpacks completely (no errors)
+PASS IPQ5018 board container is present with ath11k magic
+PASS QCN6122 board container is present with ath11k magic
+OK /etc/init.d/qca-nss-pbuf 321cad5594b3 == staged init
+OK /usr/sbin/nss-dwmac-up e0308d246cb7 == repo package/nss/nss-tools/files/nss-dwmac-up (commit bc77092)
+OK /usr/sbin/nss-wifi-experiment 617e7d4671f8 == repo package/nss/nss-tools/files/nss-wifi-experiment (commit bc77092)
+OK /etc/init.d/ax23-boot-watchdog 4a6641712551 == repo target/linux/qualcommax/ipq50xx/base-files/etc/init.d/ax23-boot-watchdog (commit bc77092)
+OK /usr/libexec/ax23-boot-watchdog bbedda3d92db == repo target/linux/qualcommax/ipq50xx/base-files/usr/libexec/ax23-boot-watchdog (commit bc77092)
+OK /usr/sbin/ax23-confirm-boot cb9c109ebd08 == repo target/linux/qualcommax/ipq50xx/base-files/usr/sbin/ax23-confirm-boot (commit bc77092)
+OK /etc/init.d/nss 5a5526286f1c == repo package/nss/nss-tools/files/nss-dwmac.init (commit bc77092)
+OK /etc/uci-defaults/99-nss-topology a541c58952e8 == repo package/nss/nss-tools/files/nss-dwmac.defaults (commit bc77092)
+OK /lib/nss/functions.sh d0a4e484e452 == repo package/nss/nss-tools/files/functions.sh (commit bc77092)
+PASS installed scripts equal the committed sources and the staged pbuf init
+PASS /lib/upgrade/platform.sh sha256 5b915ccf8bdd == expected 5b915ccf8bdd
+PASS /lib/upgrade/nand.sh sha256 7565b24bb16b == expected 7565b24bb16b
+PASS /ath11k_ahb.ko sha256 2027b43d92b9 == expected 2027b43d92b9
+PASS C. no ath11k module is autoloaded from modules.d/modules-boot.d (none)
+PASS C. ath11k core/AHB/PCI are not built into the kernel (none)
+PASS C. ath11k.ko is present as a loadable module (found 1)
+PASS C. ath11k_ahb.ko is present as a loadable module (found 1)
+PASS C. optional ath11k_pci.ko is absent or unique (found 0)
+PASS C. installed nss service fails closed while the Stage 4a UCI-default overlay is pending
+PASS C. no ath11k or MODALIAS module loader is configured in early userspace (none)
+PASS C. wifi_offload starts at 0: 98z-ax23-v08-nss-defaults sets it first; later setters fill only (['99-nss-topology']); before=[] unconditional-after=[] config1=False
+PASS no autoloaded module pulls in the NSS driver before init.d/nss (none)
+PASS first-boot script failed: 98z-ax23-v08-nss-defaults (switch bound, exit 0)
+PASS first-boot script failed: 99-ax23-network-tuning (switch bound, exit 0)
+PASS first-boot script failed: 99-nss-topology (switch bound, exit 0)
+PASS first boot, switch bound: commits wifi_autoload=0 and no wifi_offload=1 ({'wifi_autoload': '0', 'wifi_offload': '0'})
+PASS first-boot script failed: 98z-ax23-v08-nss-defaults (switch not bound, exit 0)
+PASS first-boot script failed: 99-ax23-network-tuning (switch not bound, exit 0)
+PASS first-boot script failed: 99-nss-topology (switch not bound, exit 1)
+PASS first boot, switch not bound: commits wifi_autoload=0 and no wifi_offload=1 ({'wifi_autoload': '0', 'wifi_offload': '0'})
+PASS first-boot script failed: 98z-ax23-v08-nss-defaults (topology already saved, exit 0)
+PASS first-boot script failed: 99-ax23-network-tuning (topology already saved, exit 0)
+PASS first-boot script failed: 99-nss-topology (topology already saved, exit 0)
+PASS first boot, topology already saved: commits wifi_autoload=0 and no wifi_offload=1 ({'wifi_autoload': '0', 'wifi_offload': '0'})
+PASS no RAM-test overlay, gate record, NSS start record or pre-set watchdog confirmation (none)
+PASS switch driver and 8021q tagger are built in (missing: none)
+PASS NSS, ECM and ath11k modules present once (missing: none)
+PASS one module tree (['6.18.55'])
+PASS fw_printenv/fw_setenv are configured for the AX23 v2
+PASS boot watchdog is installed and enabled (missing: none)
+PASS FIT /images/kernel-1 sha1 matches its data
+PASS FIT /images/fdt-1 sha1 matches its data
+PASS kernel release 6.18.55 == module tree 6.18.55
+PASS DTB compatible names the board
+PASS DTB is not a RAM-test DTB
+PASS DTB has both NSS capability properties (missing: none)
+PASS both radios use firmware memory mode 2 ([2, 2])
+PASS reserved-memory regions do not overlap (none)
+PASS WCSS window 0x4b000000-0x4e000000 is gap-free and no-map (reached 0x4e000000)
+PASS Q6 root PD uses wcss-sec-pil
+PASS 16 NAND partitions (16)
+UNVERIFIED --expect lib/firmware/ath11k/IPQ5018/hw1.0/board-2.bin= was not given
+UNVERIFIED --expect lib/firmware/ath11k/QCN6122/hw1.0/board-2.bin= was not given
+RESULT: INCOMPLETE

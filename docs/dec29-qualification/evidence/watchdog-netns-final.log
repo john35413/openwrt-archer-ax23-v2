@@ -1,0 +1,24 @@
+ok     CONFIRMED    want CONFIRMED    client blocks ping
+         Boot auto-confirmed (healthy for 5s consecutive at 5s, LAN client answered) — watchdog disarmed
+ok     CONFIRMED    want CONFIRMED    static IP client, first packet to the router 8 s after start
+         Boot auto-confirmed (healthy for 10s consecutive at 10s, LAN client answered) — watchdog disarmed
+ok     CONFIRMED    want CONFIRMED    neighbour entry expired before the first check [entry before:  1 STALE ]
+         Boot auto-confirmed (healthy for 5s consecutive at 5s, LAN client answered) — watchdog disarmed
+ok     CONFIRMED    want CONFIRMED    client unplugged for 25 s, then back
+         Boot auto-confirmed (healthy for 25s consecutive at 25s, LAN client answered) — watchdog disarmed
+ok     CONFIRMED    want CONFIRMED    LAN interface up only after 30 s
+         Boot auto-confirmed (healthy for 10s consecutive at 35s, LAN client answered) — watchdog disarmed
+ok     CONFIRMED    want CONFIRMED    client talks to the router all the time
+         Boot auto-confirmed (healthy for 5s consecutive at 5s, LAN client answered) — watchdog disarmed
+ok     ROLLED-BACK  want ROLLED-BACK  LAN dead, old entry STALE
+         REBOOT
+ok     ROLLED-BACK  want ROLLED-BACK  LAN died just before the watchdog looks, entry still REACHABLE [entry before:  1 REACHABLE ]
+         REBOOT
+ok     ROLLED-BACK  want ROLLED-BACK  LAN dies between the first check and the confirmation
+         REBOOT
+ok     ROLLED-BACK  want ROLLED-BACK  LAN dead, IPv6 entry still REACHABLE [entry before:  2 REACHABLE ]
+         REBOOT
+ok     ROLLED-BACK  want ROLLED-BACK  LIMIT: client connected but it never sent the router a packet
+         REBOOT
+ok     CONFIRMED    want CONFIRMED    client check switched off, no client
+         Boot auto-confirmed (healthy for 5s consecutive at 5s, LAN client not checked) — watchdog disarmed

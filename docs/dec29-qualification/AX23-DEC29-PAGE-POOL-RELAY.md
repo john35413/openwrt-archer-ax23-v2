@@ -1,0 +1,9 @@
+# PAGE_POOL and RELAY
+
+OpenWrt `config/Config-kernel.in` defines `KERNEL_PAGE_POOL` as a hidden default-n bool and `KERNEL_RELAY` as a bool. `include/kernel-defaults.mk:118-119` copies `CONFIG_KERNEL_*` entries from OpenWrt .config into the kernel configuration. Linux Kconfig dependency resolution and target config fragments also participate. The OpenWrt symbol alone is not the final Linux setting.
+
+The pinned qualcommax `config-6.18` explicitly sets `CONFIG_PAGE_POOL=y`. Linux 6.18.55 `net/core/Makefile` builds `page_pool.o` and `page_pool_user.o` under that symbol. In both published decompressed kernels, the exact NUL-terminated names `page_pool_create`, `page_pool_alloc_pages` and `page_pool_put_unrefed_netmem` are present. This supports availability of the page-pool implementation. It does not establish every resolved Kconfig value. The generic config's unset line is not the final target config.
+
+Linux `kernel/Makefile` builds relay.o under CONFIG_RELAY. The test1 kernel contains `relay_open` and its mt7915e module imports relay_open, relay_flush, relay_reset, relay_switch_subbuf and relay_file_operations. Test2 lacks that module and those kernel symbol-name matches. No test2 packaged module imports matched page-pool or relay names in the scan. ATH_SPECTRAL in the pinned ath9k Kconfig selects RELAY and requires ath9k debugfs; it is not evidence that every ath11k build needs RELAY.
+
+Removing the OpenWrt override is safe only while the intended target and package dependencies resolve as above. Make a future build gate inspect the resolved kernel .config and module imports when enabling new consumers. The published binary lacks IKCONFIG and vmlinux/Module.symvers, so exact configuration and all built-in consumers remain unverified. No ring, memory or kernel settings were changed.
