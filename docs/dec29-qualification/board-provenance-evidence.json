@@ -1,0 +1,23 @@
+{
+  "artifact": "v0.8.1-nand-test2-sysupgrade.bin",
+  "artifact_sha256": "9e26b15b49bbc93b13ffdc85d2642843ce524df898e2259ead4c99ca0132105c",
+  "method": "SHA-256 of published sysupgrade; unsquashfs -cat of root member; check_board_provenance.py",
+  "IPQ5018": {
+    "container_sha256": "f4fa2571f65ad06308add624cca5393aabbf344d562c5b0d8d8df25deb7598ff",
+    "payload_sha256": "0850f03ec1cf24a534ba3c661af28428468fe76e6baa38cf5795210f3c08b637",
+    "container_integrity": "VERIFIED",
+    "maintainer_attestation": "OWN_UNIT_ART_SLICES_REPACKED",
+    "independent_derivation": "UNVERIFIED",
+    "cross_device_compatibility": "UNVERIFIED",
+    "regional_compatibility": "UNVERIFIED"
+  },
+  "QCN6122": {
+    "container_sha256": "eaed9cac33f2f49f0a5514c8bdbba1aa3f534540c7630dcb22eb36cc66347e8f",
+    "payload_sha256": "594fe2a7f6bab97a9b9e0ddbfc70b063e3b533f78023e3a2add6b36ebd26ce32",
+    "container_integrity": "VERIFIED",
+    "maintainer_attestation": "OWN_UNIT_ART_SLICES_REPACKED",
+    "independent_derivation": "UNVERIFIED",
+    "cross_device_compatibility": "UNVERIFIED",
+    "regional_compatibility": "UNVERIFIED"
+  }
+}
